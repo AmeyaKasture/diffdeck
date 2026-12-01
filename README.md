@@ -24,10 +24,11 @@ Runs on your machine. No dependencies. Node 18+.
 - [Quick start](#quick-start)
 - [Installation](#installation)
 - [Usage](#usage)
-  - [1. Set up a repository](#1-set-up-a-repository)
+  - [1. Add the slash commands](#1-add-the-slash-commands)
   - [2. Break down a change](#2-break-down-a-change)
   - [3. Review in the browser](#3-review-in-the-browser)
   - [4. Finish the review](#4-finish-the-review)
+  - [Explain the design](#explain-the-design)
   - [Review rounds](#review-rounds)
   - [Reviewing several repositories](#reviewing-several-repositories)
 - [Commands](#commands)
@@ -134,8 +135,14 @@ diffdeck upgrade              # install the latest version, if there is one
 diffdeck upgrade --force      # reinstall even if you are up to date
 ```
 
-`upgrade` also refreshes the slash commands in the repository you run it from, and restarts the
-review server so it runs the new version. Your reviews keep their addresses.
+After installing, `upgrade`:
+
+1. **Refreshes your slash commands** in your home folder, adding any new ones (0.6.0 adds
+   `/diffdeck-explain`). Commands installed with `init --repo` are refreshed in the repository you
+   run it from.
+2. **Restarts the review server** on the new version. Your reviews keep their addresses, and open
+   review pages reload by themselves.
+3. **Shows what's new** since the version you had, once. `diffdeck changes` lists every release.
 
 > Versions before 0.2.0 have no `upgrade` command. Update those once with
 > `npm install -g github:AmeyaKasture/diffdeck`.
@@ -172,9 +179,10 @@ diffdeck init                 # all supported agents
 diffdeck init claude          # or only one: claude, cursor or opencode
 ```
 
-This adds two slash commands:
+This adds three slash commands:
 
 - `/diffdeck-breakdown` analyses a change and opens the review
+- `/diffdeck-explain` explains the design behind a change, before and after (see [Explain the design](#explain-the-design))
 - `/diffdeck-apply` implements the feedback you leave in the review
 
 The files go in your home folder, where each agent looks for per-user commands, so every
@@ -281,6 +289,36 @@ diffdeck post --yes                           # post it
 diffdeck post --yes --event request-changes   # choose the review type
 ```
 
+### Explain the design
+
+The review deck explains a change card by card. **Explain** steps back to the level of the
+design: how the system worked before, what it does now, the ideas involved, and realistic
+examples of both. Ask your agent:
+
+```
+/diffdeck-explain https://github.com/your-org/your-repo/pull/42
+```
+
+If the change is already prepared (for example after `/diffdeck-breakdown`), `/diffdeck-explain`
+on its own explains that one. The agent reads the surrounding code, not just the diff, writes
+`.diffdeck/explain.json`, and opens the page on the **Explain** tab. It contains:
+
+| Part | What you get |
+|---|---|
+| TL;DR | The problem, the idea of the solution and its main consequence, in a few sentences |
+| Architecture | Diagrams of the system **before** and **after**, and a **What changed** view that shows both in one picture. diffdeck works out what was added, removed and rewired. Click a part to see its role in each version |
+| Concepts | The abstractions you need (a new type, a protocol, an invariant), each with an analogy and a before/after example |
+| Scenarios | Concrete situations with real values ("the API returns 503, 503, then 200") as sequence diagrams you play step by step, in the old and the new version |
+| How it works | One section per mechanism, with a before/after contrast and a flowchart whose steps open the code |
+| Trade-offs, impact, FAQ | Benefits, costs and risks; compatibility, performance, operations and testing; the questions a reviewer will ask |
+
+Every code reference opens the code in place, as it is after the change or as it was before.
+It can point at any file git tracks, not only files in the diff. When a card in the review
+implements a concept or section, a link takes you to that card.
+
+When the code changes in a later round, the explanation is kept and marked out of date until
+the agent updates it. Run `diffdeck demo` to see a finished example.
+
 ### Review rounds
 
 After the code changes, collect the same PR, branch or commit again:
@@ -354,6 +392,7 @@ diffdeck review a1b2c3d
 | Command | What it does |
 |---|---|
 | `diffdeck serve` | Open this repository's review without collecting the diff again. Starts the server if needed |
+| `diffdeck serve --explain` | The same, opening the design explanation |
 | `diffdeck serve --foreground` | Run the server in this terminal (Ctrl+C stops it); useful for debugging |
 | `diffdeck list` | Show every review on the server and its address |
 | `diffdeck stop` | Remove this repository's review; the server stops when none are left |
@@ -373,13 +412,13 @@ diffdeck review a1b2c3d
 
 | Command | What it does |
 |---|---|
-| `diffdeck init` | Add `/diffdeck-breakdown` and `/diffdeck-apply` for Claude Code, Cursor and OpenCode, in your home folder |
+| `diffdeck init` | Add `/diffdeck-breakdown`, `/diffdeck-explain` and `/diffdeck-apply` for Claude Code, Cursor and OpenCode, in your home folder |
 | `diffdeck init <agent>` | Only for `claude`, `cursor` or `opencode` |
 | `diffdeck init --repo` | Put the commands in this repository instead (ignored by git locally) |
 | `diffdeck init --uninstall` | Remove the command files that `init` wrote, from your home folder and this repository |
 | `diffdeck prepare <target>` | Collect the diff only (this is what agents run) |
 | `diffdeck refresh` | Collect the same PR, branch or commit again after changes; keeps unchanged cards and their approvals |
-| `diffdeck validate` | Check the agent's `breakdown.json` and list any errors |
+| `diffdeck validate` | Check the agent's `breakdown.json` and `explain.json` and list any errors |
 | `diffdeck feedback` | Print your feedback (`.diffdeck/feedback.md`) |
 
 ### Maintenance
@@ -388,6 +427,7 @@ diffdeck review a1b2c3d
 |---|---|
 | `diffdeck upgrade` | Update to the latest version |
 | `diffdeck upgrade --force` | Reinstall the current version |
+| `diffdeck changes` | What is new in each release |
 | `diffdeck doctor` | Check Node, whether agents can find `diffdeck`, the GitHub login, a stale base branch and the slash commands |
 | `diffdeck --version` | Print the installed version |
 | `diffdeck --help` | List every command |
@@ -521,6 +561,8 @@ All files live in `.diffdeck/` at the repository root. diffdeck adds that folder
 | `diff.patch`, `diff.json`, `hunks.md` | `prepare` | The diff, parsed, with an index of its hunks |
 | `AGENT_TASK.md`, `breakdown.schema.json` | `prepare` | Instructions and output format for the agent |
 | `breakdown.json` | agent | Diagrams, change cards, flowcharts and design decisions |
+| `EXPLAIN_TASK.md`, `explain.schema.json` | `prepare` | Instructions and output format for the design explanation |
+| `explain.json` | agent | The design explanation shown under **Explain** |
 | `feedback.json` | browser | Your review state, restored when you reopen it |
 | `feedback.md` | browser | The hand-off for the agent |
 | `replies.json` | agent | Answers to your questions, shown under each one |
@@ -765,4 +807,5 @@ node bin/diffdeck.js demo
 - `bin/` is the command-line interface
 - `lib/` holds diff parsing, validation, the server, GitHub posting and the agent instructions
 - `ui/` is plain HTML, CSS and JavaScript, with no build step; `ui/graph.js` is the diagram layout engine
-- `schema/` holds the breakdown format
+- `ui/explain.js` is the Explain view (architecture comparison, scenario player, code peek)
+- `schema/` holds the breakdown and explanation formats

@@ -24,6 +24,7 @@ const S = {
   walk: null,           // index into walkthrough order
   vps: {},              // live Viewport per diagram name
   vpState: {},          // saved pan/zoom per diagram name: { key, k, x, y }
+  mode: (() => { if (location.hash === '#explain') return 'explain'; try { return localStorage.getItem('diffdeck.mode') || 'review'; } catch { return 'review'; } })(),
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -268,7 +269,7 @@ function nodeSvg(n, mode, card) {
   }
   if (mode === 'logic' && n.ref) extras += `<g class="codeicon" transform="translate(${x + w - (n.shape === 'diamond' ? w / 2 - 6 : 14)},${y + (n.shape === 'diamond' ? 12 : h / 2)})"><text>‹›</text></g>`;
 
-  const clickable = mode === 'system' ? !!n.card : !!(n.ref || Number.isInteger(n.decision));
+  const clickable = n.clickable != null ? n.clickable : mode === 'system' ? !!n.card : !!(n.ref || Number.isInteger(n.decision));
   const inert = mode === 'logic' && !clickable;
   return `<g class="gnode ch-${esc(n.change || 'unchanged')} sh-${n.shape} ty-${esc(n.type || 'none')}${clickable ? ' clickable' : ''}${inert ? ' inert' : ''}" data-act="gnode" data-node="${esc(n.id)}" tabindex="${clickable ? 0 : -1}" role="${clickable ? 'button' : 'img'}" aria-label="${esc(n.label)}${inert ? ' (no code linked)' : ''}">${shape}${textBlock(n)}${extras}</g>`;
 }
@@ -420,7 +421,10 @@ function showTip(name, id, tip, canvas, e) {
   const n = lay.nodes.find((x) => x.id === id);
   if (!n) return;
   let html = '';
-  if (name === 'overview') {
+  if (name.startsWith('x-')) {
+    html = Explain.tip(name, n);
+    if (!html) return;
+  } else if (name === 'overview') {
     const card = n.card && S.data.cards.find((c) => c.id === n.card);
     if (!card) { if (!n.sub) return; html = `<b>${esc(n.label)}</b><p>${esc(n.sub)}</p>`; } else {
       const { add, del, files } = cardStats(card);
@@ -486,6 +490,7 @@ function onDiagramNode(name, id) {
   const lay = S[`lay_${name}`];
   const n = lay && lay.nodes.find((x) => x.id === id);
   if (!n) return;
+  if (name.startsWith('x-')) { Explain.onNode(name, n); return; }
   if (name === 'overview') { if (n.card) openCard(n.card); return; }
   const card = S.data.cards.find((c) => c.id === S.openId);
   if (Number.isInteger(n.decision) && card.decisions[n.decision]) {
@@ -717,12 +722,35 @@ function renderGrid() {
     </section>`).join('');
 }
 
+function modeTabs() {
+  const x = S.data.explain;
+  const tab = (v, label, extra = '') => `<button class="${S.mode === v ? 'on' : ''}" data-act="mode" data-v="${v}" role="tab" aria-selected="${S.mode === v}">${label}${extra}</button>`;
+  return `<nav class="mode-tabs" role="tablist" aria-label="Page">
+    ${tab('review', 'Review', `<span class="n">${S.data.cards.length} cards</span>`)}
+    ${tab('explain', 'Explain', x ? (x.stale ? '<span class="n warm">out of date</span>' : '<span class="n">design, before and after</span>') : '<span class="n">not written yet</span>')}
+  </nav>`;
+}
+
+function setMode(mode) {
+  S.mode = mode;
+  S.walk = null;
+  try { localStorage.setItem('diffdeck.mode', mode); } catch { /* ignore */ }
+  history.replaceState(null, '', mode === 'explain' ? '#explain' : location.pathname + location.search);
+  renderPage();
+  window.scrollTo(0, 0);
+}
+
 function renderPage() {
   renderTopbar();
+  if (S.mode === 'explain') {
+    $('#page').innerHTML = modeTabs() + Explain.render();
+    Explain.mount();
+    return;
+  }
   const hadFocus = document.activeElement && document.activeElement.id === 'search';
   const caret = hadFocus ? document.activeElement.selectionStart : 0;
   saveVp('overview');
-  $('#page').innerHTML = renderHero() + renderCallouts() + renderToolbar() + `<div id="grid">${renderBody()}</div>`;
+  $('#page').innerHTML = modeTabs() + renderHero() + renderCallouts() + renderToolbar() + `<div id="grid">${renderBody()}</div>`;
   mountBody();
   if (hadFocus) { const s = $('#search'); s.focus(); s.setSelectionRange(caret, caret); }
 }
@@ -739,6 +767,7 @@ function mountBody() {
 
 function renderGridOnly() {
   renderTopbar();
+  if (S.mode === 'explain') return;
   const grid = $('#grid');
   if (!grid) return;
   saveVp('overview');
@@ -1358,6 +1387,8 @@ document.addEventListener('click', (e) => {
     case 'gh-force': GH.force = t.checked; renderDrawer(); break;
     case 'gh-post': if (!t.disabled) ghPost(); break;
     case 'gh-reset': GH.result = null; ghCheck(); break;
+    case 'mode': if (S.mode !== t.dataset.v) setMode(t.dataset.v); break;
+    default: if (act.startsWith('x-')) Explain.onAct(act, t, e);
   }
 });
 
@@ -1379,6 +1410,7 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); S.composer = null; renderSheet(); }
     return;
   }
+  if (S.mode === 'explain' && Explain.onKey(e, typing)) return;
   if (e.key === 'Escape') {
     if (!$('#drawer').hidden) { $('#drawer').hidden = true; renderGridOnly(); return; }
     if (S.openId) { closeSheet(); return; }
@@ -1417,13 +1449,17 @@ async function loadState(initial) {
 async function poll() {
   try {
     const res = await fetch('api/version');
-    const { version } = await res.json();
+    const { version, ui } = await res.json();
+    // diffdeck itself changed (upgrade, or a new build of the page): reload to run the new code.
+    if (ui && S.ui && ui !== S.ui) { location.reload(); return; }
+    if (ui) S.ui = ui;
     if (S.data && version !== S.data.version) {
       const before = S.data.version.split(':');
       await loadState(false);
       const after = S.data.version.split(':');
       if (before[0] !== after[0]) { toast(`Round ${S.data.meta.round || ''}: the code changed`); saveNow(); }
       else if (before[1] !== after[1]) toast(S.data.breakdown ? 'Breakdown updated' : 'Diff updated');
+      else if (before[3] !== after[3]) toast(S.data.explain ? 'Explanation updated' : 'The explanation has problems; see Explain');
       else toast('The agent replied');
     }
   } catch { /* server stopped; keep the page as is */ }

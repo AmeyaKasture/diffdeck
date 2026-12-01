@@ -1,0 +1,1041 @@
+{
+  "title": "From a single-shot fetch to a resilient, cached client",
+  "tldr": "fetchJson used to make exactly one request; now it reads a cache first and retries failures a retry can fix.\n- **Before**: any 503 or dropped connection went straight to the caller, and every call hit the network although a cache module existed.\n- **Now**: a fresh cache entry is returned at once; on a miss, up to four attempts, waiting 200, 400 and 800 ms between them, but only for 5xx and network errors.\n- **Result**: far fewer user-visible errors and requests, at the price of slower failures and data up to 30 seconds old.",
+  "before": {
+    "summary": "One attempt per call, and an unused cache.\n- `fetchJson(url)` called `fetch` once, with a hard-coded 5000 ms timeout.\n- **2xx**: parsed and returned. **Anything else**: thrown as `HTTP <status>`; network errors and timeouts thrown as they were.\n- `src/cache.js` existed (a plain Map with get and set), but nothing called it, and entries never expired.",
+    "problems": [
+      "A single 503 from a briefly overloaded upstream failed the whole user action, even though the same request would usually succeed 200 ms later.",
+      "Loading a dashboard that requests GET /api/projects three times made three network round trips for identical data.",
+      "The cache could not be wired in as it was: without expiry, a cached value would be served until the process restarted.",
+      "The timeout lived in a constant in client.js; changing it meant a code change and a deploy."
+    ],
+    "flow": {
+      "direction": "LR",
+      "nodes": [
+        {
+          "id": "caller",
+          "label": "Caller",
+          "sub": "UI / service code",
+          "type": "actor",
+          "desc": "Any code that needs JSON from the API, for example the dashboard loader."
+        },
+        {
+          "id": "client",
+          "label": "fetchJson",
+          "sub": "src/client.js",
+          "type": "component",
+          "desc": "One attempt per call. Throws on any non-2xx status or network error."
+        },
+        {
+          "id": "fetch",
+          "label": "fetch()",
+          "sub": "Node built-in",
+          "type": "external",
+          "desc": "Performs the HTTP request with a 5000 ms abort signal."
+        },
+        {
+          "id": "api",
+          "label": "Upstream API",
+          "sub": "HTTP",
+          "type": "service",
+          "desc": "Sometimes answers 503 under load, or drops the connection."
+        },
+        {
+          "id": "cache",
+          "label": "cache",
+          "sub": "src/cache.js",
+          "type": "data",
+          "desc": "A Map with get/set and no expiry. Not used by anything."
+        }
+      ],
+      "edges": [
+        {
+          "from": "caller",
+          "to": "client",
+          "label": "fetchJson(url)"
+        },
+        {
+          "from": "client",
+          "to": "fetch",
+          "label": "one attempt"
+        },
+        {
+          "from": "fetch",
+          "to": "api",
+          "label": "HTTP GET"
+        }
+      ]
+    }
+  },
+  "after": {
+    "summary": "Cache first, then a retry loop that knows which failures are worth retrying.\n1. **Cache lookup**: a fresh hit is returned without touching the network.\n2. **On a miss**: up to `1 + retries` attempts, each with the configured timeout.\n3. **Each answer**:\n   - **5xx or network error**: retried, after an exponentially growing pause\n   - **4xx**: marked fatal, thrown at once\n   - **2xx**: parsed, stored in the cache for `cacheTtlMs`, returned\n4. **Cache entries** are `{ value, expires }`; an expired entry is deleted the first time it is read.\n\nAll four knobs (`timeout`, `retries`, `backoffMs`, `cacheTtlMs`) live in config.json.",
+    "gains": [
+      "Transient failures are absorbed: an upstream that returns 503 twice and then 200 costs the user about 600 ms instead of an error.",
+      "Repeated GETs of the same URL within 30 seconds are served from memory with no network round trip.",
+      "Client errors (400, 401, 404) still fail fast, so retries never hide a bug in the request.",
+      "Timeout, retry count, backoff and cache lifetime can be tuned in config.json without touching code."
+    ],
+    "flow": {
+      "direction": "LR",
+      "nodes": [
+        {
+          "id": "caller",
+          "label": "Caller",
+          "sub": "UI / service code",
+          "type": "actor",
+          "desc": "Unchanged: still calls fetchJson(url), so no call site had to change."
+        },
+        {
+          "id": "client",
+          "label": "fetchJson",
+          "sub": "src/client.js",
+          "type": "component",
+          "change": "modified",
+          "desc": "Cache lookup, then a retry loop that tells retryable failures (5xx, network) from fatal ones (4xx).",
+          "card": "retry-loop"
+        },
+        {
+          "id": "config",
+          "label": "config.json",
+          "sub": "timeout, retries, backoffMs, cacheTtlMs",
+          "type": "data",
+          "desc": "The four tuning knobs, read once when client.js is loaded.",
+          "card": "config-knobs"
+        },
+        {
+          "id": "cache",
+          "label": "cache",
+          "sub": "src/cache.js",
+          "type": "data",
+          "change": "modified",
+          "desc": "Entries are { value, expires }. get() deletes and misses an expired entry; set() takes a TTL.",
+          "card": "ttl-cache"
+        },
+        {
+          "id": "sleep",
+          "label": "sleep(ms)",
+          "sub": "backoff timer",
+          "type": "component",
+          "desc": "Waits backoffMs * 2^attempt between attempts: 200, 400, 800, 1600 ms with the default config.",
+          "card": "retry-loop"
+        },
+        {
+          "id": "fetch",
+          "label": "fetch()",
+          "sub": "Node built-in",
+          "type": "external",
+          "desc": "Unchanged, but now called up to four times per fetchJson call."
+        },
+        {
+          "id": "api",
+          "label": "Upstream API",
+          "sub": "HTTP",
+          "type": "service",
+          "desc": "Unchanged. Sees fewer requests overall (cache hits) but up to four per failing call."
+        }
+      ],
+      "edges": [
+        {
+          "from": "caller",
+          "to": "client",
+          "label": "fetchJson(url)"
+        },
+        {
+          "from": "client",
+          "to": "config",
+          "label": "reads at load"
+        },
+        {
+          "from": "client",
+          "to": "cache",
+          "label": "get / set"
+        },
+        {
+          "from": "client",
+          "to": "fetch",
+          "label": "up to 4 attempts"
+        },
+        {
+          "from": "client",
+          "to": "sleep",
+          "label": "between attempts"
+        },
+        {
+          "from": "fetch",
+          "to": "api",
+          "label": "HTTP GET"
+        }
+      ]
+    }
+  },
+  "concepts": [
+    {
+      "id": "retryable-vs-fatal",
+      "name": "Retryable vs fatal failures",
+      "what": "Not every failure deserves a second attempt.\n- **5xx or network error**: the server, or the path to it, had a problem that may be gone in a moment. Thrown as an ordinary Error, so the loop retries it.\n- **4xx**: the request itself is wrong (bad id, missing token); sending it again gives the same answer. Tagged `fatal: true`, so the catch block rethrows it at once.",
+      "analogy": "A busy signal is worth redialling; a 'number does not exist' message is not.",
+      "example": {
+        "caption": "How each response is classified in the loop",
+        "lang": "js",
+        "after": "// 503 Service Unavailable -> retry\nif (res.status >= 500) throw new Error(`HTTP ${res.status}`);\n// 404 Not Found -> give up now\nif (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { fatal: true });\n...\n} catch (err) {\n  if (err.fatal) throw err;   // 4xx leaves the loop\n  lastError = err;            // 5xx or network: try again"
+      },
+      "refs": [
+        {
+          "file": "src/client.js",
+          "lines": [
+            14,
+            21
+          ],
+          "label": "Classification and catch"
+        }
+      ],
+      "card": "retry-loop"
+    },
+    {
+      "id": "exponential-backoff",
+      "name": "Exponential backoff",
+      "what": "Between attempts the client waits backoffMs * 2^attempt. With backoffMs = 200 that is 200 ms after the first failure, then 400 ms, then 800 ms. Growing pauses give an overloaded upstream time to recover instead of hitting it again immediately, while keeping the first retry quick.",
+      "analogy": "Knocking on a door, then waiting a little longer each time before knocking again.",
+      "example": {
+        "caption": "Timeline of a call that fails every time (retries = 3, backoffMs = 200)",
+        "lang": "txt",
+        "after": "t=0      attempt 0 -> 503\nt=200    attempt 1 -> 503   (waited 200 ms)\nt=600    attempt 2 -> 503   (waited 400 ms)\nt=1400   attempt 3 -> 503   (waited 800 ms)\nt=3000   throw HTTP 503     (waited 1600 ms first)"
+      },
+      "refs": [
+        {
+          "file": "src/client.js",
+          "lines": [
+            22,
+            22
+          ]
+        }
+      ],
+      "card": "retry-loop"
+    },
+    {
+      "id": "ttl-cache",
+      "name": "Time-to-live (TTL) cache entries",
+      "what": "Each cached value now carries the time at which it stops being valid. get() compares that with the clock: an expired entry is deleted and reported as a miss, so the next fetchJson goes to the network and refreshes it. Expiry happens lazily on read; there is no background timer.",
+      "analogy": "A carton of milk with a best-before date: you check the date when you take it out, not every morning.",
+      "example": {
+        "caption": "What the store holds for /api/projects",
+        "lang": "js",
+        "before": "store.get('/api/projects')\n// -> [{ id: 7, name: 'Atlas' }]   (forever)",
+        "after": "store.get('/api/projects')\n// -> { value: [{ id: 7, name: 'Atlas' }],\n//      expires: 1733050030000 }   (now + 30000 ms)"
+      },
+      "refs": [
+        {
+          "file": "src/cache.js",
+          "lines": [
+            3,
+            15
+          ],
+          "label": "get and set with expiry"
+        },
+        {
+          "file": "src/cache.js",
+          "lines": [
+            3,
+            9
+          ],
+          "side": "old",
+          "label": "The old get and set"
+        }
+      ],
+      "card": "ttl-cache"
+    },
+    {
+      "id": "cache-aside",
+      "name": "Cache-aside reads",
+      "what": "The client, not the cache, decides when to read and fill it: look in the cache, and only on a miss fetch and then store the result. Only successful responses are stored, so an error is never cached. Callers can skip the lookup with `{ noCache: true }`.",
+      "example": {
+        "caption": "Three dashboard widgets load /api/projects within 30 seconds",
+        "lang": "txt",
+        "before": "widget A -> network (180 ms)\nwidget B -> network (175 ms)\nwidget C -> network (190 ms)",
+        "after": "widget A -> network (180 ms), stored until t+30 s\nwidget B -> cache   (<1 ms)\nwidget C -> cache   (<1 ms)"
+      },
+      "refs": [
+        {
+          "file": "src/client.js",
+          "lines": [
+            6,
+            8
+          ]
+        },
+        {
+          "file": "src/client.js",
+          "lines": [
+            16,
+            18
+          ]
+        }
+      ],
+      "card": "retry-loop"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "transient-503",
+      "title": "The API is briefly overloaded: 503, 503, then 200",
+      "setup": "The dashboard calls fetchJson('https://api.example.com/v1/projects'). The cache is empty. The upstream is restarting a pod and answers 503 Service Unavailable to the first two requests, then 200 with [{ \"id\": 7, \"name\": \"Atlas\" }].",
+      "participants": [
+        {
+          "id": "ui",
+          "label": "Dashboard",
+          "type": "actor"
+        },
+        {
+          "id": "client",
+          "label": "fetchJson",
+          "type": "component"
+        },
+        {
+          "id": "cache",
+          "label": "cache",
+          "type": "data"
+        },
+        {
+          "id": "api",
+          "label": "Upstream API",
+          "type": "service"
+        }
+      ],
+      "before": [
+        {
+          "from": "ui",
+          "to": "client",
+          "label": "fetchJson('/v1/projects')"
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "GET /v1/projects",
+          "note": "The only attempt, with a 5000 ms timeout.",
+          "ref": {
+            "file": "src/client.js",
+            "lines": [
+              4,
+              4
+            ],
+            "side": "old"
+          }
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "503 Service Unavailable",
+          "kind": "error"
+        },
+        {
+          "from": "client",
+          "to": "ui",
+          "label": "throw Error('HTTP 503')",
+          "kind": "error",
+          "note": "res.ok is false, so the error goes straight to the caller. The dashboard shows 'Could not load projects'.",
+          "ref": {
+            "file": "src/client.js",
+            "lines": [
+              5,
+              5
+            ],
+            "side": "old"
+          }
+        }
+      ],
+      "after": [
+        {
+          "from": "ui",
+          "to": "client",
+          "label": "fetchJson('/v1/projects')"
+        },
+        {
+          "from": "client",
+          "to": "cache",
+          "label": "get('/v1/projects')",
+          "new": true,
+          "note": "Cache-aside: look before going to the network.",
+          "ref": {
+            "file": "src/client.js",
+            "lines": [
+              7,
+              8
+            ]
+          }
+        },
+        {
+          "from": "cache",
+          "to": "client",
+          "label": "undefined (miss)",
+          "kind": "return",
+          "new": true
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "GET /v1/projects (attempt 0)"
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "503 Service Unavailable",
+          "kind": "error",
+          "note": "status >= 500: thrown as an ordinary error, so the loop will retry.",
+          "ref": {
+            "file": "src/client.js",
+            "lines": [
+              14,
+              14
+            ]
+          }
+        },
+        {
+          "from": "client",
+          "to": "client",
+          "label": "sleep 200 ms",
+          "kind": "self",
+          "new": true,
+          "note": "backoffMs * 2^0 = 200.",
+          "ref": {
+            "file": "src/client.js",
+            "lines": [
+              22,
+              22
+            ]
+          }
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "GET /v1/projects (attempt 1)",
+          "new": true
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "503 Service Unavailable",
+          "kind": "error"
+        },
+        {
+          "from": "client",
+          "to": "client",
+          "label": "sleep 400 ms",
+          "kind": "self",
+          "new": true,
+          "note": "backoffMs * 2^1 = 400."
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "GET /v1/projects (attempt 2)",
+          "new": true
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "200 OK [{ id: 7, name: 'Atlas' }]",
+          "kind": "return"
+        },
+        {
+          "from": "client",
+          "to": "cache",
+          "label": "set('/v1/projects', body, 30000)",
+          "new": true,
+          "note": "Only a successful body is cached, for cacheTtlMs.",
+          "ref": {
+            "file": "src/client.js",
+            "lines": [
+              16,
+              17
+            ]
+          }
+        },
+        {
+          "from": "client",
+          "to": "ui",
+          "label": "[{ id: 7, name: 'Atlas' }]",
+          "kind": "return",
+          "note": "The user sees the projects about 600 ms later than usual, instead of an error."
+        }
+      ],
+      "outcome": {
+        "before": "The user gets an error after one round trip.",
+        "after": "The user gets the data after roughly 600 ms of extra waiting, and the next 30 seconds of calls are served from the cache."
+      }
+    },
+    {
+      "id": "not-found",
+      "title": "A request that can never succeed: 404 Not Found",
+      "setup": "A stale link calls fetchJson('https://api.example.com/v1/projects/9999'). Project 9999 was deleted, so the API answers 404.",
+      "participants": [
+        {
+          "id": "ui",
+          "label": "Project page",
+          "type": "actor"
+        },
+        {
+          "id": "client",
+          "label": "fetchJson",
+          "type": "component"
+        },
+        {
+          "id": "cache",
+          "label": "cache",
+          "type": "data"
+        },
+        {
+          "id": "api",
+          "label": "Upstream API",
+          "type": "service"
+        }
+      ],
+      "before": [
+        {
+          "from": "ui",
+          "to": "client",
+          "label": "fetchJson('/v1/projects/9999')"
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "GET /v1/projects/9999"
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "404 Not Found",
+          "kind": "error"
+        },
+        {
+          "from": "client",
+          "to": "ui",
+          "label": "throw Error('HTTP 404')",
+          "kind": "error"
+        }
+      ],
+      "after": [
+        {
+          "from": "ui",
+          "to": "client",
+          "label": "fetchJson('/v1/projects/9999')"
+        },
+        {
+          "from": "client",
+          "to": "cache",
+          "label": "get('/v1/projects/9999')",
+          "new": true
+        },
+        {
+          "from": "cache",
+          "to": "client",
+          "label": "undefined (miss)",
+          "kind": "return",
+          "new": true
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "GET /v1/projects/9999 (attempt 0)"
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "404 Not Found",
+          "kind": "error",
+          "note": "Not a 5xx, and not ok: the error is tagged fatal.",
+          "ref": {
+            "file": "src/client.js",
+            "lines": [
+              15,
+              15
+            ]
+          }
+        },
+        {
+          "from": "client",
+          "to": "ui",
+          "label": "throw Error('HTTP 404')",
+          "kind": "error",
+          "note": "The catch block rethrows fatal errors at once: no sleep, no second request, nothing cached.",
+          "ref": {
+            "file": "src/client.js",
+            "lines": [
+              20,
+              20
+            ]
+          }
+        }
+      ],
+      "outcome": {
+        "before": "Fails after one request.",
+        "after": "Still fails after one request, with the same error: the retry logic is invisible for client errors."
+      }
+    },
+    {
+      "id": "outage",
+      "title": "The API is down for a minute",
+      "setup": "The upstream is fully down and every request gets 503. Default config: retries 3, backoffMs 200, timeout 5000.",
+      "participants": [
+        {
+          "id": "ui",
+          "label": "Dashboard",
+          "type": "actor"
+        },
+        {
+          "id": "client",
+          "label": "fetchJson",
+          "type": "component"
+        },
+        {
+          "id": "api",
+          "label": "Upstream API",
+          "type": "service"
+        }
+      ],
+      "before": [
+        {
+          "from": "ui",
+          "to": "client",
+          "label": "fetchJson('/v1/projects')"
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "GET /v1/projects"
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "503",
+          "kind": "error"
+        },
+        {
+          "from": "client",
+          "to": "ui",
+          "label": "throw Error('HTTP 503') after ~50 ms",
+          "kind": "error"
+        }
+      ],
+      "after": [
+        {
+          "from": "ui",
+          "to": "client",
+          "label": "fetchJson('/v1/projects')"
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "attempt 0"
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "503",
+          "kind": "error"
+        },
+        {
+          "from": "client",
+          "to": "client",
+          "label": "sleep 200 ms",
+          "kind": "self",
+          "new": true
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "attempt 1",
+          "new": true
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "503",
+          "kind": "error"
+        },
+        {
+          "from": "client",
+          "to": "client",
+          "label": "sleep 400 ms",
+          "kind": "self",
+          "new": true
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "attempt 2",
+          "new": true
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "503",
+          "kind": "error"
+        },
+        {
+          "from": "client",
+          "to": "client",
+          "label": "sleep 800 ms",
+          "kind": "self",
+          "new": true
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "attempt 3 (last)",
+          "new": true
+        },
+        {
+          "from": "api",
+          "to": "client",
+          "label": "503",
+          "kind": "error"
+        },
+        {
+          "from": "client",
+          "to": "client",
+          "label": "sleep 1600 ms",
+          "kind": "self",
+          "new": true,
+          "note": "The loop sleeps after every failure, including the last one, so the caller waits 1.6 s more before getting an error that is already certain.",
+          "ref": {
+            "file": "src/client.js",
+            "lines": [
+              21,
+              22
+            ]
+          }
+        },
+        {
+          "from": "client",
+          "to": "ui",
+          "label": "throw Error('HTTP 503') after ~3 s",
+          "kind": "error",
+          "ref": {
+            "file": "src/client.js",
+            "lines": [
+              25,
+              25
+            ]
+          }
+        }
+      ],
+      "outcome": {
+        "before": "Each call fails in about 50 ms with one request to the API.",
+        "after": "Each call fails after about 3 seconds and sends 4 requests to an API that is already down. If requests time out instead of failing fast, the wait can reach about 23 seconds (4 x 5 s plus 3 s of sleeps)."
+      }
+    }
+  ],
+  "sections": [
+    {
+      "id": "retry-decision",
+      "title": "How one call decides what to do",
+      "body": "Every attempt ends in one of three ways:\n1. **Success**: return the body, and fill the cache.\n2. **Fatal error** (4xx): leave the loop at once.\n3. **Retryable error** (5xx, timeout, connection reset): remember it in `lastError`, pause, try again.\n\n- The loop runs `retries + 1` times: `retries: 3` means up to four requests.\n- When attempts run out, the last retryable error is thrown, so callers see the same `HTTP 503` as before, just later.",
+      "before": "One attempt; every failure is final.",
+      "after": "Up to four attempts; only 5xx and network failures are retried.",
+      "flow": {
+        "nodes": [
+          {
+            "id": "s",
+            "label": "fetchJson(url)",
+            "shape": "start"
+          },
+          {
+            "id": "hit",
+            "label": "Fresh cache entry?",
+            "shape": "decision",
+            "change": "added",
+            "ref": {
+              "file": "src/client.js",
+              "lines": [
+                7,
+                8
+              ]
+            }
+          },
+          {
+            "id": "req",
+            "label": "fetch with timeout",
+            "shape": "io",
+            "change": "modified",
+            "ref": {
+              "file": "src/client.js",
+              "lines": [
+                13,
+                13
+              ]
+            }
+          },
+          {
+            "id": "ok",
+            "label": "Status 2xx?",
+            "shape": "decision",
+            "ref": {
+              "file": "src/client.js",
+              "lines": [
+                14,
+                15
+              ]
+            }
+          },
+          {
+            "id": "five",
+            "label": "5xx or network error?",
+            "shape": "decision",
+            "change": "added",
+            "ref": {
+              "file": "src/client.js",
+              "lines": [
+                19,
+                21
+              ]
+            }
+          },
+          {
+            "id": "store",
+            "label": "cache.set(url, body, ttl)",
+            "shape": "io",
+            "change": "added",
+            "ref": {
+              "file": "src/client.js",
+              "lines": [
+                16,
+                17
+              ]
+            }
+          },
+          {
+            "id": "more",
+            "label": "Attempts left?",
+            "shape": "decision",
+            "change": "added",
+            "ref": {
+              "file": "src/client.js",
+              "lines": [
+                11,
+                11
+              ]
+            }
+          },
+          {
+            "id": "wait",
+            "label": "sleep backoff * 2^n",
+            "shape": "step",
+            "change": "added",
+            "ref": {
+              "file": "src/client.js",
+              "lines": [
+                22,
+                22
+              ]
+            }
+          },
+          {
+            "id": "ret",
+            "label": "return body",
+            "shape": "end"
+          },
+          {
+            "id": "err",
+            "label": "throw error",
+            "shape": "end"
+          }
+        ],
+        "edges": [
+          {
+            "from": "s",
+            "to": "hit"
+          },
+          {
+            "from": "hit",
+            "to": "ret",
+            "label": "yes",
+            "change": "added"
+          },
+          {
+            "from": "hit",
+            "to": "req",
+            "label": "no"
+          },
+          {
+            "from": "req",
+            "to": "ok"
+          },
+          {
+            "from": "ok",
+            "to": "store",
+            "label": "yes"
+          },
+          {
+            "from": "store",
+            "to": "ret"
+          },
+          {
+            "from": "ok",
+            "to": "five",
+            "label": "no"
+          },
+          {
+            "from": "five",
+            "to": "err",
+            "label": "no (4xx)"
+          },
+          {
+            "from": "five",
+            "to": "wait",
+            "label": "yes",
+            "change": "added"
+          },
+          {
+            "from": "wait",
+            "to": "more",
+            "change": "added"
+          },
+          {
+            "from": "more",
+            "to": "req",
+            "label": "yes",
+            "change": "added"
+          },
+          {
+            "from": "more",
+            "to": "err",
+            "label": "no",
+            "change": "added"
+          }
+        ]
+      },
+      "refs": [
+        {
+          "file": "src/client.js",
+          "lines": [
+            6,
+            26
+          ],
+          "label": "fetchJson after the change"
+        },
+        {
+          "file": "src/client.js",
+          "lines": [
+            3,
+            7
+          ],
+          "side": "old",
+          "label": "fetchJson before"
+        }
+      ],
+      "card": "retry-loop"
+    },
+    {
+      "id": "cache-placement",
+      "title": "Where the cache sits, and what it keys on",
+      "body": "The cache sits in front of the retry loop, so a hit skips the network and all retry logic.\n- **Key**: the URL string alone. Right for today's GET requests, but `opts` is not part of it:\n  - a call with different headers (another user's `Authorization`) gets the cached answer\n  - so does a POST to the same URL\n  - callers that need fresh or per-user data must pass `{ noCache: true }`\n- **What is stored**: only successful bodies.\n- **Quirk**: a falsy body such as `0` or `null` is stored but read as a miss, because the check is `if (cached && ...)`.",
+      "before": "The cache module existed but nothing used it.",
+      "after": "Every fetchJson call reads it first; successful responses are written for cacheTtlMs (30 s).",
+      "refs": [
+        {
+          "file": "src/client.js",
+          "lines": [
+            7,
+            8
+          ]
+        },
+        {
+          "file": "src/cache.js",
+          "lines": [
+            3,
+            11
+          ]
+        }
+      ],
+      "card": "ttl-cache"
+    },
+    {
+      "id": "config",
+      "title": "Configuration moved into config.json",
+      "body": "Timeouts and retry settings moved out of the code.\n- `DEFAULT_TIMEOUT` is gone; client.js `require`s config.json when it loads.\n- It reads `timeout`, `retries`, `backoffMs` and `cacheTtlMs`.\n- Node caches `require`, so a change to config.json takes effect on the next process start, not while running.",
+      "before": "{ \"timeout\": 5000 } existed but the client used its own constant.",
+      "after": "{ \"timeout\": 5000, \"retries\": 3, \"backoffMs\": 200, \"cacheTtlMs\": 30000 }",
+      "refs": [
+        {
+          "file": "config.json",
+          "lines": [
+            1,
+            1
+          ]
+        },
+        {
+          "file": "src/client.js",
+          "lines": [
+            1,
+            2
+          ]
+        }
+      ],
+      "card": "config-knobs"
+    }
+  ],
+  "tradeoffs": [
+    {
+      "kind": "benefit",
+      "title": "Fewer user-visible errors",
+      "detail": "Short upstream blips (a pod restart, a load-balancer hiccup) are absorbed by the 200 to 800 ms retries."
+    },
+    {
+      "kind": "benefit",
+      "title": "Less load and lower latency for repeated reads",
+      "detail": "Identical GETs within 30 s cost a Map lookup instead of a round trip."
+    },
+    {
+      "kind": "cost",
+      "title": "Slower failures",
+      "detail": "A hard outage now takes about 3 s to report instead of about 50 ms, and up to about 23 s when requests time out."
+    },
+    {
+      "kind": "cost",
+      "title": "Possibly stale data",
+      "detail": "A value can be up to 30 s old. Fine for a project list; wrong for anything that must reflect a write the user just made."
+    },
+    {
+      "kind": "risk",
+      "title": "Retry storms during an outage",
+      "detail": "Every client sends four requests per call to an API that is already struggling. There is no jitter or circuit breaker, so clients retry in lockstep."
+    },
+    {
+      "kind": "risk",
+      "title": "Cache key ignores the request options",
+      "detail": "Different headers or methods for the same URL share one cache entry, so per-user responses could leak between callers who do not pass noCache."
+    },
+    {
+      "kind": "risk",
+      "title": "Non-idempotent requests are retried",
+      "detail": "A POST that times out after the server processed it will be sent again; the loop does not look at the method."
+    }
+  ],
+  "impact": {
+    "compatibility": "The signature fetchJson(url, opts) is unchanged and errors keep the 'HTTP <status>' message, so callers need no changes. New: opts.noCache.",
+    "performance": "Cache hits drop latency to under a millisecond. Worst-case failing calls are about 3 s slower.",
+    "operations": "Upstream sees up to 4x requests from callers during an incident. Tune retries and backoffMs in config.json if that is too many.",
+    "testing": "test/client.test.js covers TTL expiry only. The retry loop (5xx retried, 4xx not, sleeps between attempts) has no test."
+  },
+  "faq": [
+    {
+      "q": "Why is a 4xx not retried?",
+      "a": "It means the request is wrong: a missing resource, a bad token or invalid input. Sending it again returns the same status, so retrying would only add delay and load."
+    },
+    {
+      "q": "Does the cache survive a restart?",
+      "a": "No. It is an in-memory Map in this process, so it starts empty after every restart and is not shared between instances."
+    },
+    {
+      "q": "Why does a failing call wait 1.6 s at the end?",
+      "a": "The sleep runs in the catch block after every retryable failure, including the last one. Sleeping only when another attempt follows would make outages fail about 1.6 s sooner."
+    },
+    {
+      "q": "What happens to a request that times out?",
+      "a": "AbortSignal.timeout aborts it and fetch throws an AbortError. That is not tagged fatal, so it is retried like a 5xx."
+    },
+    {
+      "q": "How do I bypass the cache?",
+      "a": "Pass { noCache: true } as the second argument. The response is still written to the cache afterwards."
+    }
+  ]
+}

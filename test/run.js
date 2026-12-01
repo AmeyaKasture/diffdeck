@@ -349,9 +349,122 @@ test('init writes commands to the home folder and none to the repository', () =>
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-let failed = 0;
-for (const [name, fn] of tests) {
-  try { fn(); console.log(`ok   ${name}`); } catch (e) { failed++; console.log(`FAIL ${name}\n     ${e.message}`); }
-}
-console.log(`\n${tests.length - failed}/${tests.length} passed`);
-process.exitCode = failed ? 1 : 0;
+test('explain: the demo explanation is valid; mistakes are reported', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const { check } = require('../lib/explain');
+  const demo = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'demo', 'explain.json'), 'utf8'));
+  const cards = new Set(JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'demo', 'breakdown.json'), 'utf8')).cards.map((c) => c.id));
+  const ok = check(demo, cards);
+  assert.deepStrictEqual(ok.errors, []);
+  assert.deepStrictEqual(ok.warnings, []);
+
+  const bad = JSON.parse(JSON.stringify(demo));
+  bad.scenarios[0].after[1].to = 'nobody';
+  bad.after.flow.edges.push({ from: 'client', to: 'ghost' });
+  bad.concepts[0].refs = [{ file: '../etc/passwd', lines: [1, 2] }];
+  bad.sections[0].card = 'no-such-card';
+  bad.extra = 1;
+  const r = check(bad, cards);
+  const all = r.errors.join('\n');
+  assert.match(all, /scenarios\[0\]\.after\[1\]\.to: unknown participant "nobody"/);
+  assert.match(all, /after\.flow\.edges\[6\]\.to: unknown node "ghost"/);
+  assert.match(all, /concepts\[0\]\.refs\[0\]\.file: must be a path inside the repository/);
+  assert.match(all, /extra: unknown field/);
+  assert.match(r.warnings.join('\n'), /sections\[0\]\.card: no card "no-such-card"/);
+
+  assert.match(check({ ...demo, scenarios: [] }, cards).errors.join('\n'), /scenarios: at least one scenario required/);
+  const renamed = JSON.parse(JSON.stringify(demo));
+  renamed.before.flow.nodes.forEach((n) => { n.id = `old-${n.id}`; });
+  renamed.before.flow.edges.forEach((e) => { e.from = `old-${e.from}`; e.to = `old-${e.to}`; });
+  assert.match(check(renamed, cards).warnings.join('\n'), /share no node ids/);
+
+  // Walls of text are flagged; the same words as a list are not.
+  const words = Array.from({ length: 70 }, (_, i) => `word${i}`).join(' ');
+  const wall = check({ ...demo, sections: [{ id: 'a', title: 'A', body: words }] }, cards);
+  assert.match(wall.warnings.join('\n'), /sections\[0\]\.body: a paragraph of \d+ characters; break it into bullets/);
+  const listed = check({ ...demo, sections: [{ id: 'a', title: 'A', body: `Lead.\n${Array.from({ length: 7 }, () => `- ${words.slice(0, 60)}`).join('\n')}` }] }, cards);
+  assert.deepStrictEqual(listed.warnings, []);
+});
+
+test('explain: kept across an unchanged prepare, marked stale when the code changes', () => {
+  const { tmp, git, write, fs, path, done } = gitRepo();
+  git(tmp, 'init', '-q', '-b', 'main');
+  write(tmp, 'a.txt', lines(20));
+  git(tmp, 'add', '.'); git(tmp, 'commit', '-qm', 'base');
+  write(tmp, 'a.txt', lines(20, { 3: 'x' }));
+  delete require.cache[require.resolve('../lib/source')];
+  const { prepare } = require('../lib/source');
+  const r1 = prepare(tmp, {});
+  assert.ok(fs.existsSync(path.join(r1.dir, 'EXPLAIN_TASK.md')));
+  assert.ok(fs.existsSync(path.join(r1.dir, 'explain.schema.json')));
+  const file = path.join(r1.dir, 'explain.json');
+  fs.writeFileSync(file, JSON.stringify({ title: 't', tldr: 'x' }));
+
+  prepare(tmp, {});
+  assert.ok(!JSON.parse(fs.readFileSync(file, 'utf8')).stale, 'same diff: kept as is');
+
+  write(tmp, 'a.txt', lines(20, { 3: 'y' }));
+  const r3 = prepare(tmp, {});
+  assert.strictEqual(r3.rounds.explained, true);
+  const x = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.match(x.stale, /Written for round 1/);
+  assert.strictEqual(x.title, 't');
+  assert.ok(fs.existsSync(path.join(r1.dir, 'rounds', '1', 'explain.json')), 'archived');
+  done();
+});
+
+test('api/file serves tracked files outside the diff, never untracked ones', async () => {
+  const { tmp, git, write, path, done } = gitRepo();
+  git(tmp, 'init', '-q', '-b', 'main');
+  write(tmp, 'a.txt', lines(5)); write(tmp, 'lib/keep.js', 'const keep = 1;\n');
+  git(tmp, 'add', '.'); git(tmp, 'commit', '-qm', 'base');
+  write(tmp, 'a.txt', lines(5, { 2: 'x' }));
+  write(tmp, '.env', 'SECRET=1\n');
+  delete require.cache[require.resolve('../lib/source')];
+  const { prepare } = require('../lib/source');
+  const { repoApp } = require('../lib/server');
+  const { dir } = prepare(tmp, {});
+  const handle = repoApp(dir);
+  const get = (p, side = 'new') => new Promise((resolve) => {
+    const res = { writeHead(status) { this.status = status; }, end(body) { resolve({ status: this.status, body: JSON.parse(body) }); } };
+    handle({ method: 'GET', headers: {} }, res, '/api/file', new URLSearchParams({ path: p, side }));
+  });
+  const kept = await get('lib/keep.js');
+  assert.strictEqual(kept.status, 200, JSON.stringify(kept.body));
+  assert.strictEqual(kept.body.text, 'const keep = 1;\n');
+  assert.strictEqual((await get('lib/keep.js', 'old')).body.text, 'const keep = 1;\n');
+  assert.strictEqual((await get('.env')).status, 404);
+  assert.strictEqual((await get('../outside.txt')).status, 404);
+  assert.ok(path.isAbsolute(dir));
+  done();
+});
+
+test('release notes: one per version, shown once after an upgrade', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { spawnSync } = require('child_process');
+  const changes = require('../lib/changes');
+  const { version } = require('../package.json');
+  assert.strictEqual(changes[0].version, version, 'package.json was bumped without a release note in lib/changes.js');
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-notes-'));
+  const run = (...a) => spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'diffdeck.js'), ...a], { encoding: 'utf8', env: { ...process.env, DIFFDECK_HOME: home } });
+  assert.doesNotMatch(run('list').stderr, /What's new/, 'a fresh install says nothing');
+  fs.writeFileSync(path.join(home, 'last-version'), '0.0.1\n');
+  const first = run('list');
+  assert.match(first.stderr, new RegExp(`upgraded to ${version.replace(/\./g, '\\.')}\\. What's new`));
+  assert.doesNotMatch(first.stdout, /What's new/, 'notes go to stderr only');
+  assert.doesNotMatch(run('list').stderr, /What's new/, 'shown once');
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+(async () => {
+  let failed = 0;
+  for (const [name, fn] of tests) {
+    try { await fn(); console.log(`ok   ${name}`); } catch (e) { failed++; console.log(`FAIL ${name}\n     ${e.message}`); }
+  }
+  console.log(`\n${tests.length - failed}/${tests.length} passed`);
+  process.exitCode = failed ? 1 : 0;
+})();

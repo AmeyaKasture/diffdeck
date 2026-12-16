@@ -29,6 +29,7 @@ Runs on your machine. No dependencies. Node 18+.
   - [3. Review in the browser](#3-review-in-the-browser)
   - [4. Finish the review](#4-finish-the-review)
   - [Explain the design](#explain-the-design)
+  - [Design a feature](#design-a-feature)
   - [Review rounds](#review-rounds)
   - [Reviewing several repositories](#reviewing-several-repositories)
 - [Commands](#commands)
@@ -179,10 +180,11 @@ diffdeck init                 # all supported agents
 diffdeck init claude          # or only one: claude, cursor or opencode
 ```
 
-This adds three slash commands:
+This adds four slash commands:
 
 - `/diffdeck-breakdown` analyses a change and opens the review
 - `/diffdeck-explain` explains the design behind a change, before and after (see [Explain the design](#explain-the-design))
+- `/diffdeck-design` designs a feature before it is built (see [Design a feature](#design-a-feature))
 - `/diffdeck-apply` implements the feedback you leave in the review
 
 The files go in your home folder, where each agent looks for per-user commands, so every
@@ -319,6 +321,35 @@ implements a concept or section, a link takes you to that card.
 When the code changes in a later round, the explanation is kept and marked out of date until
 the agent updates it. Run `diffdeck demo` to see a finished example.
 
+### Design a feature
+
+Review and Explain look at a change that exists. **Design** plans one that does not exist yet.
+Ask your agent:
+
+```
+/diffdeck-design resumable migrations
+```
+
+1. The agent asks **which feature or workflow** you are planning, unless you said it already.
+2. It asks whether you **have a workflow in mind**. Describe it step by step, or say no and it
+   proposes one.
+3. It reads the code the feature touches, writes `.diffdeck/design.json`, and opens the
+   **Design** tab. No pull request or branch is needed: `diffdeck design` prepares the workspace.
+
+The Design tab shows:
+
+| Part | What you get |
+|---|---|
+| Feature, TL;DR | The feature restated, so you can check the agent understood, and the design in a few lines |
+| Workflow | The steps from the user's point of view, marked as yours or proposed by the agent |
+| Today and with the design | The architecture today and with the design, and a view of what changes, as in Explain |
+| Decisions | One card per decision: the question, why it matters, the case of the workflow it affects, and 2-4 options with pros, cons and effort. Each option has its own diagram of that case, so switching options shows how the flow changes |
+| Plan, open questions | Implementation steps for the recommended options, and what only you can answer |
+
+On each card, **choose** an option (or leave the recommendation) and add a note for the agent. Your
+choices go into `feedback.md`; **Hand off to agent** and `/diffdeck-apply` build the design as
+chosen.
+
 ### Review rounds
 
 After the code changes, collect the same PR, branch or commit again:
@@ -393,6 +424,7 @@ diffdeck review a1b2c3d
 |---|---|
 | `diffdeck serve` | Open this repository's review without collecting the diff again. Starts the server if needed |
 | `diffdeck serve --explain` | The same, opening the design explanation |
+| `diffdeck serve --design` | The same, opening the feature design |
 | `diffdeck serve --foreground` | Run the server in this terminal (Ctrl+C stops it); useful for debugging |
 | `diffdeck list` | Show every review on the server and its address |
 | `diffdeck stop` | Remove this repository's review; the server stops when none are left |
@@ -412,13 +444,14 @@ diffdeck review a1b2c3d
 
 | Command | What it does |
 |---|---|
-| `diffdeck init` | Add `/diffdeck-breakdown`, `/diffdeck-explain` and `/diffdeck-apply` for Claude Code, Cursor and OpenCode, in your home folder |
+| `diffdeck init` | Add `/diffdeck-breakdown`, `/diffdeck-explain`, `/diffdeck-design` and `/diffdeck-apply` for Claude Code, Cursor and OpenCode, in your home folder |
 | `diffdeck init <agent>` | Only for `claude`, `cursor` or `opencode` |
 | `diffdeck init --repo` | Put the commands in this repository instead (ignored by git locally) |
 | `diffdeck init --uninstall` | Remove the command files that `init` wrote, from your home folder and this repository |
 | `diffdeck prepare <target>` | Collect the diff only (this is what agents run) |
 | `diffdeck refresh` | Collect the same PR, branch or commit again after changes; keeps unchanged cards and their approvals |
-| `diffdeck validate` | Check the agent's `breakdown.json` and `explain.json` and list any errors |
+| `diffdeck design` | Prepare `.diffdeck/` for designing a feature; no pull request or branch needed |
+| `diffdeck validate` | Check the agent's `breakdown.json`, `explain.json` and `design.json` and list any errors |
 | `diffdeck feedback` | Print your feedback (`.diffdeck/feedback.md`) |
 
 ### Maintenance
@@ -563,6 +596,8 @@ All files live in `.diffdeck/` at the repository root. diffdeck adds that folder
 | `breakdown.json` | agent | Diagrams, change cards, flowcharts and design decisions |
 | `EXPLAIN_TASK.md`, `explain.schema.json` | `prepare` | Instructions and output format for the design explanation |
 | `explain.json` | agent | The design explanation shown under **Explain** |
+| `DESIGN_TASK.md`, `design.schema.json` | `prepare`, `design` | Instructions and output format for a feature design |
+| `design.json` | agent | The feature design shown under **Design**; kept when a new change is prepared |
 | `feedback.json` | browser | Your review state, restored when you reopen it |
 | `feedback.md` | browser | The hand-off for the agent |
 | `replies.json` | agent | Answers to your questions, shown under each one |
@@ -807,5 +842,6 @@ node bin/diffdeck.js demo
 - `bin/` is the command-line interface
 - `lib/` holds diff parsing, validation, the server, GitHub posting and the agent instructions
 - `ui/` is plain HTML, CSS and JavaScript, with no build step; `ui/graph.js` is the diagram layout engine
-- `ui/explain.js` is the Explain view (architecture comparison, scenario player, code peek)
-- `schema/` holds the breakdown and explanation formats
+- `ui/explain.js` is the Explain and Design views (architecture comparison, scenario player, decision cards, code peek)
+- `schema/` holds the breakdown, explanation and design formats
+- `test/browser/run.js` checks the Explain and Design tabs in headless Chrome (`node --experimental-websocket test/browser/run.js` on Node 20); it is not part of `npm test`

@@ -1,0 +1,563 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "diffdeck design",
+  "description": "An agent-written design for a feature or workflow that is planned but not built yet: the workflow before and after, and one card per design decision, each with options and a diagram of the case it affects.",
+  "type": "object",
+  "required": [
+    "title",
+    "feature",
+    "workflow",
+    "tldr",
+    "before",
+    "after",
+    "decisions"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "One-line name for the design."
+    },
+    "feature": {
+      "type": "string",
+      "description": "The feature or workflow the user wants, restated as 2-3 `- ` bullets so they can confirm you understood. Bullet points only, no paragraphs."
+    },
+    "workflow": {
+      "type": "object",
+      "required": [
+        "name",
+        "source",
+        "steps"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "e.g. 'Resume a failed migration'."
+        },
+        "source": {
+          "enum": [
+            "user",
+            "proposed"
+          ],
+          "description": "user: the user described the workflow; proposed: they had none in mind and you created it."
+        },
+        "steps": {
+          "type": "string",
+          "description": "The workflow as numbered steps, from the user's point of view. Markdown: a short lead sentence, then `- ` bullets or `1. ` numbered steps (indent two spaces to nest), `### ` headings, `code` and **bold**. No paragraph longer than about three lines."
+        }
+      }
+    },
+    "tldr": {
+      "type": "string",
+      "description": "What the design does: one sentence plus 2-4 `- ` bullets."
+    },
+    "stale": {
+      "type": "string",
+      "description": "Set by diffdeck. Update the design, then delete this field."
+    },
+    "before": {
+      "type": "object",
+      "description": "How the system worked before this change.",
+      "required": [
+        "summary"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "summary": {
+          "type": "string",
+          "description": "How it worked, in a paragraph or two. For a brand-new feature, say what users or callers did without it."
+        },
+        "problems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Concrete limitations or failures of the old design that motivated the change."
+        },
+        "flow": {
+          "$ref": "#/$defs/architecture"
+        }
+      }
+    },
+    "after": {
+      "type": "object",
+      "description": "How the system works with this change.",
+      "required": [
+        "summary"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "summary": {
+          "type": "string"
+        },
+        "gains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What is now possible or better, concretely."
+        },
+        "flow": {
+          "$ref": "#/$defs/architecture"
+        }
+      }
+    },
+    "scenarios": {
+      "type": "array",
+      "minItems": 0,
+      "description": "Optional: the workflow played step by step as sequence diagrams, today (before) and with the design (after).",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "setup",
+          "participants",
+          "after"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "title": {
+            "type": "string",
+            "description": "e.g. 'The upstream API returns 503 twice, then 200'."
+          },
+          "setup": {
+            "type": "string",
+            "description": "The situation, with realistic values (ids, payloads, timings, config)."
+          },
+          "participants": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "label"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "type": {
+                  "enum": [
+                    "actor",
+                    "component",
+                    "service",
+                    "data",
+                    "external"
+                  ]
+                }
+              }
+            }
+          },
+          "before": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/step"
+            },
+            "description": "What happened in this scenario before the change. Omit only if the scenario was impossible before."
+          },
+          "after": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/step"
+            }
+          },
+          "outcome": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "before": {
+                "type": "string"
+              },
+              "after": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "decisions": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Every real design decision, one card each, in the order they should be decided.",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "question",
+          "why",
+          "case",
+          "options",
+          "recommended"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "question": {
+            "type": "string",
+            "description": "The choice, as a question: 'Where is resume state stored?'"
+          },
+          "why": {
+            "type": "string",
+            "description": "Why it must be decided and what depends on it. Markdown: a short lead sentence, then `- ` bullets or `1. ` numbered steps (indent two spaces to nest), `### ` headings, `code` and **bold**. No paragraph longer than about three lines."
+          },
+          "case": {
+            "type": "object",
+            "required": [
+              "title"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "title": {
+                "type": "string",
+                "description": "The case of the workflow this decision affects: 'The migrate job dies at 60% of the rows'."
+              },
+              "setup": {
+                "type": "string",
+                "description": "Realistic inputs for that case."
+              }
+            }
+          },
+          "options": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "label",
+                "description",
+                "pros",
+                "cons"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9-]*$"
+                },
+                "label": {
+                  "type": "string",
+                  "description": "2-6 words."
+                },
+                "description": {
+                  "type": "string",
+                  "description": "What this option means concretely in this codebase. Markdown: a short lead sentence, then `- ` bullets or `1. ` numbered steps (indent two spaces to nest), `### ` headings, `code` and **bold**. No paragraph longer than about three lines."
+                },
+                "pros": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "cons": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "effort": {
+                  "enum": [
+                    "small",
+                    "medium",
+                    "large"
+                  ]
+                },
+                "flow": {
+                  "$ref": "#/$defs/logic",
+                  "description": "How the case flows with this option. Use the same node ids across options for steps they share, and mark change on what differs."
+                },
+                "refs": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/ref"
+                  }
+                }
+              }
+            }
+          },
+          "recommended": {
+            "type": "string",
+            "description": "The id of the option you recommend."
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ref"
+            }
+          }
+        }
+      }
+    },
+    "plan": {
+      "type": "string",
+      "description": "Optional implementation plan as numbered steps, assuming the recommended options. Markdown: a short lead sentence, then `- ` bullets or `1. ` numbered steps (indent two spaces to nest), `### ` headings, `code` and **bold**. No paragraph longer than about three lines."
+    },
+    "openQuestions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Things only the user can answer, or that the code does not settle."
+    }
+  },
+  "$defs": {
+    "ref": {
+      "type": "object",
+      "required": [
+        "file",
+        "lines"
+      ],
+      "additionalProperties": false,
+      "description": "Code to show. Any file tracked in the repository, not only files in the diff.",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "side": {
+          "enum": [
+            "new",
+            "old"
+          ],
+          "description": "old = the file before the change (old line numbers). Default new."
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "architecture": {
+      "type": "object",
+      "description": "Components and how they interact. Use the SAME node id for the same component in before.flow and after.flow: diffdeck compares them to show what was added, removed or changed.",
+      "required": [
+        "nodes",
+        "edges"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "direction": {
+          "enum": [
+            "LR",
+            "TB"
+          ]
+        },
+        "nodes": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label",
+              "type"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "sub": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "actor",
+                  "component",
+                  "service",
+                  "data",
+                  "external"
+                ]
+              },
+              "desc": {
+                "type": "string",
+                "description": "What this part does (in this version), shown when hovered or clicked."
+              },
+              "change": {
+                "enum": [
+                  "modified"
+                ],
+                "description": "Set on an after.flow node whose behaviour changed although its label did not."
+              },
+              "card": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "from",
+              "to"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "logic": {
+      "type": "object",
+      "description": "Flowchart of one mechanism.",
+      "required": [
+        "nodes",
+        "edges"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "label",
+              "shape"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "shape": {
+                "enum": [
+                  "start",
+                  "end",
+                  "step",
+                  "decision",
+                  "io"
+                ]
+              },
+              "change": {
+                "enum": [
+                  "added",
+                  "modified",
+                  "removed",
+                  "unchanged"
+                ]
+              },
+              "ref": {
+                "$ref": "#/$defs/ref"
+              }
+            }
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "from",
+              "to"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "type": "string"
+              },
+              "to": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "change": {
+                "enum": [
+                  "added",
+                  "modified",
+                  "removed",
+                  "unchanged"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "required": [
+        "from",
+        "to",
+        "label"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "type": "string",
+          "description": "Participant id."
+        },
+        "to": {
+          "type": "string",
+          "description": "Participant id; the same as from for internal work."
+        },
+        "label": {
+          "type": "string",
+          "description": "The message or action, with real values: 'GET /users/42', '503 Service Unavailable', 'sleep 400 ms'."
+        },
+        "kind": {
+          "enum": [
+            "call",
+            "return",
+            "error",
+            "self"
+          ],
+          "description": "Default call; self when from = to."
+        },
+        "note": {
+          "type": "string",
+          "description": "Why this step happens and what state changes, shown as the step is played."
+        },
+        "new": {
+          "type": "boolean",
+          "description": "In after: this step did not exist before the change."
+        },
+        "ref": {
+          "$ref": "#/$defs/ref"
+        }
+      }
+    }
+  }
+}

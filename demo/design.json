@@ -1,0 +1,963 @@
+{
+  "title": "A circuit breaker for fetchJson",
+  "feature": "- When the upstream API is down, **stop sending it requests** for a while.\n- Callers **fail fast** instead of waiting through retries.\n- Every 30 s, **probe** the API once, and **resume** as soon as it answers.",
+  "workflow": {
+    "name": "Ride out an upstream outage",
+    "source": "proposed",
+    "steps": "1. The API at `api.example.com` starts failing; calls go through the existing retry loop.\n2. After **5 calls in a row** fail even with retries, the breaker for that host **opens**.\n3. For the next **30 s**, `fetchJson` calls to that host fail at once with `CircuitOpenError`, without touching the network.\n4. After 30 s the breaker is **half-open**: the next call is let through as a probe.\n5. If the probe succeeds the breaker **closes** and traffic resumes; if it fails, it opens for another 30 s."
+  },
+  "tldr": "Add a small per-host circuit breaker in front of the retry loop.\n- **Today**: during an outage every call still makes 4 attempts and waits about 3 s before failing.\n- **With the design**: after 5 failed calls the host is skipped for 30 s, and callers fail in under a millisecond.\n- **Cost**: one new module, two config keys, and callers must handle `CircuitOpenError`.",
+  "before": {
+    "summary": "Every call runs the full retry loop, whatever happened to the calls before it.\n- `fetchJson` checks the cache, then makes up to `1 + retries` attempts with backoff.\n- Nothing remembers that the last 100 calls to this host failed.",
+    "problems": [
+      "During an outage each call takes about 3 s to fail and sends 4 requests to a host that is already down.",
+      "A dashboard polling every 5 s keeps 4 requests in flight per poll against the failing host.",
+      "There is no way for callers to tell 'the API is down' from 'this request failed'."
+    ],
+    "flow": {
+      "direction": "LR",
+      "nodes": [
+        {
+          "id": "caller",
+          "label": "Caller",
+          "sub": "dashboard, services",
+          "type": "actor",
+          "desc": "Calls fetchJson(url)."
+        },
+        {
+          "id": "client",
+          "label": "fetchJson",
+          "sub": "src/client.js",
+          "type": "component",
+          "desc": "Cache lookup, then a retry loop of up to 4 attempts."
+        },
+        {
+          "id": "cache",
+          "label": "cache",
+          "sub": "src/cache.js",
+          "type": "data",
+          "desc": "Map of { value, expires }; expired entries are deleted when read."
+        },
+        {
+          "id": "config",
+          "label": "config.json",
+          "sub": "timeout, retries, backoffMs, cacheTtlMs",
+          "type": "data",
+          "desc": "Read once at load."
+        },
+        {
+          "id": "api",
+          "label": "Upstream API",
+          "sub": "api.example.com",
+          "type": "service",
+          "desc": "Gets every attempt, outage or not."
+        }
+      ],
+      "edges": [
+        {
+          "from": "caller",
+          "to": "client",
+          "label": "fetchJson(url)"
+        },
+        {
+          "from": "client",
+          "to": "cache",
+          "label": "get / set"
+        },
+        {
+          "from": "client",
+          "to": "config",
+          "label": "reads"
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "up to 4 attempts"
+        }
+      ]
+    }
+  },
+  "after": {
+    "summary": "A breaker per host sits between the cache and the retry loop.\n1. **Closed** (normal): calls run as today; a call that fails after its retries counts as one failure.\n2. **Open**: after 5 failures in a row, calls to that host throw `CircuitOpenError` at once.\n3. **Half-open**: after 30 s, one call is let through to probe the host.",
+    "gains": [
+      "During an outage callers fail in under a millisecond instead of about 3 s.",
+      "The failing host gets one probe every 30 s instead of 4 requests per call.",
+      "Callers can catch `CircuitOpenError` and show 'service unavailable' instead of a generic error."
+    ],
+    "flow": {
+      "direction": "LR",
+      "nodes": [
+        {
+          "id": "caller",
+          "label": "Caller",
+          "sub": "dashboard, services",
+          "type": "actor",
+          "desc": "Calls fetchJson(url); may now catch CircuitOpenError."
+        },
+        {
+          "id": "client",
+          "label": "fetchJson",
+          "sub": "src/client.js",
+          "type": "component",
+          "change": "modified",
+          "desc": "Asks the breaker before the retry loop, and reports the outcome after it."
+        },
+        {
+          "id": "breaker",
+          "label": "breaker",
+          "sub": "src/breaker.js",
+          "type": "component",
+          "desc": "One state per host: closed, open or half-open, with a failure count and an open-until time."
+        },
+        {
+          "id": "cache",
+          "label": "cache",
+          "sub": "src/cache.js",
+          "type": "data",
+          "desc": "Unchanged unless decision 3 picks 'serve stale data'."
+        },
+        {
+          "id": "config",
+          "label": "config.json",
+          "sub": "+ breakerFailures, breakerOpenMs",
+          "type": "data",
+          "change": "modified",
+          "desc": "Two new keys: breakerFailures (5) and breakerOpenMs (30000)."
+        },
+        {
+          "id": "api",
+          "label": "Upstream API",
+          "sub": "api.example.com",
+          "type": "service",
+          "desc": "Gets no requests while the breaker is open, then one probe."
+        }
+      ],
+      "edges": [
+        {
+          "from": "caller",
+          "to": "client",
+          "label": "fetchJson(url)"
+        },
+        {
+          "from": "client",
+          "to": "cache",
+          "label": "get / set"
+        },
+        {
+          "from": "client",
+          "to": "breaker",
+          "label": "allow? / record"
+        },
+        {
+          "from": "client",
+          "to": "config",
+          "label": "reads"
+        },
+        {
+          "from": "client",
+          "to": "api",
+          "label": "only when allowed"
+        }
+      ]
+    }
+  },
+  "decisions": [
+    {
+      "id": "what-counts",
+      "question": "What counts as a failure for the breaker?",
+      "why": "This decides how fast the breaker opens and what can open it.\n- Too eager, and one slow minute shuts a host off.\n- Too strict, and an outage is noticed only after many slow calls.",
+      "case": {
+        "title": "The API answers 503 to every request",
+        "setup": "retries 3, backoffMs 200, breakerFailures 5; the dashboard calls fetchJson('/v1/projects') every 5 s."
+      },
+      "options": [
+        {
+          "id": "after-retries",
+          "label": "A call that fails after retries",
+          "description": "Record one failure when the retry loop gives up (it reaches `throw lastError`).\n- 4xx errors never count: they are the caller's fault.\n- 5 failed calls open the breaker, which is 20 attempts.",
+          "pros": [
+            "Uses the retry loop's existing judgement of what is retryable",
+            "A single dropped connection never counts"
+          ],
+          "cons": [
+            "Opens only after about 15 s of 3-s failures"
+          ],
+          "effort": "small",
+          "flow": {
+            "nodes": [
+              {
+                "id": "s",
+                "label": "fetchJson(url)",
+                "shape": "start"
+              },
+              {
+                "id": "loop",
+                "label": "retry loop: 4 attempts",
+                "shape": "io",
+                "ref": {
+                  "file": "src/client.js",
+                  "lines": [
+                    11,
+                    24
+                  ]
+                }
+              },
+              {
+                "id": "ok",
+                "label": "Succeeded?",
+                "shape": "decision"
+              },
+              {
+                "id": "reset",
+                "label": "breaker.success(host)",
+                "shape": "step",
+                "change": "added"
+              },
+              {
+                "id": "fail",
+                "label": "breaker.failure(host)",
+                "shape": "step",
+                "change": "added",
+                "ref": {
+                  "file": "src/client.js",
+                  "lines": [
+                    25,
+                    25
+                  ]
+                }
+              },
+              {
+                "id": "ret",
+                "label": "return body",
+                "shape": "end"
+              },
+              {
+                "id": "err",
+                "label": "throw lastError",
+                "shape": "end"
+              }
+            ],
+            "edges": [
+              {
+                "from": "s",
+                "to": "loop"
+              },
+              {
+                "from": "loop",
+                "to": "ok"
+              },
+              {
+                "from": "ok",
+                "to": "reset",
+                "label": "yes"
+              },
+              {
+                "from": "reset",
+                "to": "ret"
+              },
+              {
+                "from": "ok",
+                "to": "fail",
+                "label": "no, retries used up"
+              },
+              {
+                "from": "fail",
+                "to": "err"
+              }
+            ]
+          }
+        },
+        {
+          "id": "every-attempt",
+          "label": "Every failed attempt",
+          "description": "Record a failure inside the catch block, for each attempt that fails with a 5xx or network error.\n- 5 failed attempts open the breaker, about 1.4 s into the first failing call.",
+          "pros": [
+            "Opens within the first failing call",
+            "Fewest requests to a host that is down"
+          ],
+          "cons": [
+            "One flaky second (two dropped connections) can open it",
+            "The retry loop then fights the breaker mid-call"
+          ],
+          "effort": "small",
+          "flow": {
+            "nodes": [
+              {
+                "id": "s",
+                "label": "fetchJson(url)",
+                "shape": "start"
+              },
+              {
+                "id": "try",
+                "label": "attempt",
+                "shape": "io",
+                "ref": {
+                  "file": "src/client.js",
+                  "lines": [
+                    13,
+                    13
+                  ]
+                }
+              },
+              {
+                "id": "ok",
+                "label": "Succeeded?",
+                "shape": "decision"
+              },
+              {
+                "id": "reset",
+                "label": "breaker.success(host)",
+                "shape": "step",
+                "change": "added"
+              },
+              {
+                "id": "fail",
+                "label": "breaker.failure(host)",
+                "shape": "step",
+                "change": "added",
+                "ref": {
+                  "file": "src/client.js",
+                  "lines": [
+                    19,
+                    22
+                  ]
+                }
+              },
+              {
+                "id": "open",
+                "label": "Breaker open now?",
+                "shape": "decision",
+                "change": "added"
+              },
+              {
+                "id": "more",
+                "label": "Attempts left?",
+                "shape": "decision"
+              },
+              {
+                "id": "ret",
+                "label": "return body",
+                "shape": "end"
+              },
+              {
+                "id": "err",
+                "label": "throw",
+                "shape": "end"
+              }
+            ],
+            "edges": [
+              {
+                "from": "s",
+                "to": "try"
+              },
+              {
+                "from": "try",
+                "to": "ok"
+              },
+              {
+                "from": "ok",
+                "to": "reset",
+                "label": "yes"
+              },
+              {
+                "from": "reset",
+                "to": "ret"
+              },
+              {
+                "from": "ok",
+                "to": "fail",
+                "label": "no"
+              },
+              {
+                "from": "fail",
+                "to": "open"
+              },
+              {
+                "from": "open",
+                "to": "err",
+                "label": "yes",
+                "change": "added"
+              },
+              {
+                "from": "open",
+                "to": "more",
+                "label": "no"
+              },
+              {
+                "from": "more",
+                "to": "try",
+                "label": "yes"
+              },
+              {
+                "from": "more",
+                "to": "err",
+                "label": "no"
+              }
+            ]
+          }
+        },
+        {
+          "id": "include-4xx",
+          "label": "Any error, 4xx too",
+          "description": "Count every thrown error, including the fatal 4xx ones.\n- Simplest to write: one `try/catch` around the whole call.",
+          "pros": [
+            "One line of code"
+          ],
+          "cons": [
+            "A caller requesting a deleted project (404) five times shuts off the whole host for everyone",
+            "Mixes the caller's bugs with the server's health"
+          ],
+          "effort": "small",
+          "flow": {
+            "nodes": [
+              {
+                "id": "s",
+                "label": "fetchJson(url)",
+                "shape": "start"
+              },
+              {
+                "id": "loop",
+                "label": "retry loop",
+                "shape": "io"
+              },
+              {
+                "id": "ok",
+                "label": "Succeeded?",
+                "shape": "decision"
+              },
+              {
+                "id": "reset",
+                "label": "breaker.success(host)",
+                "shape": "step",
+                "change": "added"
+              },
+              {
+                "id": "fail",
+                "label": "breaker.failure(host), 4xx included",
+                "shape": "step",
+                "change": "added"
+              },
+              {
+                "id": "ret",
+                "label": "return body",
+                "shape": "end"
+              },
+              {
+                "id": "err",
+                "label": "throw",
+                "shape": "end"
+              }
+            ],
+            "edges": [
+              {
+                "from": "s",
+                "to": "loop"
+              },
+              {
+                "from": "loop",
+                "to": "ok"
+              },
+              {
+                "from": "ok",
+                "to": "reset",
+                "label": "yes"
+              },
+              {
+                "from": "reset",
+                "to": "ret"
+              },
+              {
+                "from": "ok",
+                "to": "fail",
+                "label": "no (5xx, network or 4xx)"
+              },
+              {
+                "from": "fail",
+                "to": "err"
+              }
+            ]
+          }
+        }
+      ],
+      "recommended": "after-retries",
+      "refs": [
+        {
+          "file": "src/client.js",
+          "lines": [
+            19,
+            25
+          ],
+          "label": "where failures are known today"
+        }
+      ]
+    },
+    {
+      "id": "scope",
+      "question": "Is there one breaker per host, per URL, or one for everything?",
+      "why": "The scope decides what an outage takes down with it.\n- Too wide, and a healthy service is blocked along with a broken one.\n- Too narrow, and the breaker learns slowly, one URL at a time.",
+      "case": {
+        "title": "api.example.com is down; status.example.com is fine",
+        "setup": "The dashboard calls /v1/projects and /v1/users on api.example.com, and /health on status.example.com."
+      },
+      "options": [
+        {
+          "id": "per-host",
+          "label": "One breaker per host",
+          "description": "Key the breaker state by `new URL(url).host`.\n- Every endpoint of a down host fails fast together.\n- Other hosts are unaffected.",
+          "pros": [
+            "Matches how outages usually happen: a host or its load balancer goes down",
+            "A handful of states to keep"
+          ],
+          "cons": [
+            "One broken endpoint (only /v1/projects failing) blocks its healthy neighbours on the same host"
+          ],
+          "effort": "small",
+          "flow": {
+            "nodes": [
+              {
+                "id": "s",
+                "label": "fetchJson('https://api.example.com/v1/users')",
+                "shape": "start"
+              },
+              {
+                "id": "key",
+                "label": "key = 'api.example.com'",
+                "shape": "step",
+                "change": "added"
+              },
+              {
+                "id": "state",
+                "label": "Breaker for key open?",
+                "shape": "decision",
+                "change": "added"
+              },
+              {
+                "id": "fast",
+                "label": "throw CircuitOpenError",
+                "shape": "end",
+                "change": "added"
+              },
+              {
+                "id": "loop",
+                "label": "retry loop as today",
+                "shape": "io"
+              },
+              {
+                "id": "ret",
+                "label": "result",
+                "shape": "end"
+              }
+            ],
+            "edges": [
+              {
+                "from": "s",
+                "to": "key"
+              },
+              {
+                "from": "key",
+                "to": "state"
+              },
+              {
+                "from": "state",
+                "to": "fast",
+                "label": "yes: users blocked too",
+                "change": "added"
+              },
+              {
+                "from": "state",
+                "to": "loop",
+                "label": "no"
+              },
+              {
+                "from": "loop",
+                "to": "ret"
+              }
+            ]
+          }
+        },
+        {
+          "id": "per-url",
+          "label": "One breaker per URL",
+          "description": "Key the state by the full URL, query string included.\n- Only the failing endpoint is blocked.",
+          "pros": [
+            "A partial outage blocks only what is broken"
+          ],
+          "cons": [
+            "Each URL must fail 5 times on its own before it is protected",
+            "Unbounded state: one entry per distinct URL, including ids and query strings"
+          ],
+          "effort": "medium",
+          "flow": {
+            "nodes": [
+              {
+                "id": "s",
+                "label": "fetchJson('https://api.example.com/v1/users')",
+                "shape": "start"
+              },
+              {
+                "id": "key",
+                "label": "key = the whole URL",
+                "shape": "step",
+                "change": "added"
+              },
+              {
+                "id": "state",
+                "label": "Breaker for key open?",
+                "shape": "decision",
+                "change": "added"
+              },
+              {
+                "id": "fast",
+                "label": "throw CircuitOpenError",
+                "shape": "end",
+                "change": "added"
+              },
+              {
+                "id": "loop",
+                "label": "retry loop as today: 4 attempts against a down host",
+                "shape": "io"
+              },
+              {
+                "id": "ret",
+                "label": "result",
+                "shape": "end"
+              }
+            ],
+            "edges": [
+              {
+                "from": "s",
+                "to": "key"
+              },
+              {
+                "from": "key",
+                "to": "state"
+              },
+              {
+                "from": "state",
+                "to": "fast",
+                "label": "yes",
+                "change": "added"
+              },
+              {
+                "from": "state",
+                "to": "loop",
+                "label": "no: /v1/users not failed yet"
+              },
+              {
+                "from": "loop",
+                "to": "ret"
+              }
+            ]
+          }
+        },
+        {
+          "id": "global",
+          "label": "One breaker for everything",
+          "description": "A single state for all calls made by this process.",
+          "pros": [
+            "The least code"
+          ],
+          "cons": [
+            "status.example.com is blocked because api.example.com is down"
+          ],
+          "effort": "small",
+          "flow": {
+            "nodes": [
+              {
+                "id": "s",
+                "label": "fetchJson('https://status.example.com/health')",
+                "shape": "start"
+              },
+              {
+                "id": "state",
+                "label": "The one breaker open?",
+                "shape": "decision",
+                "change": "added"
+              },
+              {
+                "id": "fast",
+                "label": "throw CircuitOpenError",
+                "shape": "end",
+                "change": "added"
+              },
+              {
+                "id": "loop",
+                "label": "retry loop as today",
+                "shape": "io"
+              },
+              {
+                "id": "ret",
+                "label": "result",
+                "shape": "end"
+              }
+            ],
+            "edges": [
+              {
+                "from": "s",
+                "to": "state"
+              },
+              {
+                "from": "state",
+                "to": "fast",
+                "label": "yes: a healthy host blocked",
+                "change": "added"
+              },
+              {
+                "from": "state",
+                "to": "loop",
+                "label": "no"
+              },
+              {
+                "from": "loop",
+                "to": "ret"
+              }
+            ]
+          }
+        }
+      ],
+      "recommended": "per-host"
+    },
+    {
+      "id": "when-open",
+      "question": "What does a caller get while the breaker is open?",
+      "why": "This is what users see during an outage.\n- It also decides whether the cache has to change: today `cache.get` **deletes** an expired entry when it reads it, so stale data is gone.",
+      "case": {
+        "title": "The breaker is open and the cached projects list expired 2 minutes ago",
+        "setup": "The dashboard calls fetchJson('/v1/projects'); cacheTtlMs is 30000."
+      },
+      "options": [
+        {
+          "id": "throw",
+          "label": "Throw CircuitOpenError",
+          "description": "Fail at once with `CircuitOpenError` (a subclass of `Error` with `host` and `retryAt`).\n- Callers can catch it and say \"service unavailable, retrying at 10:42:30\".",
+          "pros": [
+            "Honest: nothing pretends to be fresh",
+            "No change to the cache"
+          ],
+          "cons": [
+            "Every caller that wants a nicer message must catch the new error"
+          ],
+          "effort": "small",
+          "flow": {
+            "nodes": [
+              {
+                "id": "s",
+                "label": "fetchJson('/v1/projects')",
+                "shape": "start"
+              },
+              {
+                "id": "hit",
+                "label": "Fresh cache entry?",
+                "shape": "decision",
+                "ref": {
+                  "file": "src/client.js",
+                  "lines": [
+                    7,
+                    8
+                  ]
+                }
+              },
+              {
+                "id": "open",
+                "label": "Breaker open?",
+                "shape": "decision",
+                "change": "added"
+              },
+              {
+                "id": "fast",
+                "label": "throw CircuitOpenError(host, retryAt)",
+                "shape": "end",
+                "change": "added"
+              },
+              {
+                "id": "loop",
+                "label": "retry loop",
+                "shape": "io"
+              },
+              {
+                "id": "ret",
+                "label": "return body",
+                "shape": "end"
+              }
+            ],
+            "edges": [
+              {
+                "from": "s",
+                "to": "hit"
+              },
+              {
+                "from": "hit",
+                "to": "ret",
+                "label": "yes"
+              },
+              {
+                "from": "hit",
+                "to": "open",
+                "label": "no (expired, deleted)"
+              },
+              {
+                "from": "open",
+                "to": "fast",
+                "label": "yes",
+                "change": "added"
+              },
+              {
+                "from": "open",
+                "to": "loop",
+                "label": "no"
+              },
+              {
+                "from": "loop",
+                "to": "ret"
+              }
+            ]
+          }
+        },
+        {
+          "id": "stale",
+          "label": "Serve stale data if any",
+          "description": "Return the last cached value, even if expired, marked as stale.\n- Needs a cache change: keep expired entries and add `cache.getStale(key)`.\n- Falls back to `CircuitOpenError` when nothing was ever cached.",
+          "pros": [
+            "The dashboard keeps showing the last known projects during an outage"
+          ],
+          "cons": [
+            "Changes the cache's contract: expired entries are kept, so memory grows",
+            "Callers must be able to tell stale data from fresh"
+          ],
+          "effort": "medium",
+          "refs": [
+            {
+              "file": "src/cache.js",
+              "lines": [
+                6,
+                9
+              ],
+              "label": "expired entries are deleted today"
+            }
+          ],
+          "flow": {
+            "nodes": [
+              {
+                "id": "s",
+                "label": "fetchJson('/v1/projects')",
+                "shape": "start"
+              },
+              {
+                "id": "hit",
+                "label": "Fresh cache entry?",
+                "shape": "decision",
+                "ref": {
+                  "file": "src/client.js",
+                  "lines": [
+                    7,
+                    8
+                  ]
+                }
+              },
+              {
+                "id": "open",
+                "label": "Breaker open?",
+                "shape": "decision",
+                "change": "added"
+              },
+              {
+                "id": "stale",
+                "label": "cache.getStale(url)",
+                "shape": "io",
+                "change": "added",
+                "ref": {
+                  "file": "src/cache.js",
+                  "lines": [
+                    3,
+                    11
+                  ]
+                }
+              },
+              {
+                "id": "have",
+                "label": "Anything cached?",
+                "shape": "decision",
+                "change": "added"
+              },
+              {
+                "id": "old",
+                "label": "return stale body (marked stale)",
+                "shape": "end",
+                "change": "added"
+              },
+              {
+                "id": "fast",
+                "label": "throw CircuitOpenError",
+                "shape": "end",
+                "change": "added"
+              },
+              {
+                "id": "loop",
+                "label": "retry loop",
+                "shape": "io"
+              },
+              {
+                "id": "ret",
+                "label": "return body",
+                "shape": "end"
+              }
+            ],
+            "edges": [
+              {
+                "from": "s",
+                "to": "hit"
+              },
+              {
+                "from": "hit",
+                "to": "ret",
+                "label": "yes"
+              },
+              {
+                "from": "hit",
+                "to": "open",
+                "label": "no"
+              },
+              {
+                "from": "open",
+                "to": "stale",
+                "label": "yes",
+                "change": "added"
+              },
+              {
+                "from": "stale",
+                "to": "have"
+              },
+              {
+                "from": "have",
+                "to": "old",
+                "label": "yes",
+                "change": "added"
+              },
+              {
+                "from": "have",
+                "to": "fast",
+                "label": "no",
+                "change": "added"
+              },
+              {
+                "from": "open",
+                "to": "loop",
+                "label": "no"
+              },
+              {
+                "from": "loop",
+                "to": "ret"
+              }
+            ]
+          }
+        }
+      ],
+      "recommended": "throw"
+    }
+  ],
+  "plan": "Assuming the recommended options:\n1. Add `src/breaker.js`: a `Map` of host → `{ state, failures, openUntil }`, with `allow(host)`, `success(host)` and `failure(host)`.\n2. Add `breakerFailures: 5` and `breakerOpenMs: 30000` to `config.json`.\n3. In `fetchJson`, after the cache lookup, call `breaker.allow(host)`; throw `CircuitOpenError` when it says no.\n4. Call `breaker.success(host)` before returning a body, and `breaker.failure(host)` just before `throw lastError`.\n5. Tests: open after 5 failures, fail fast while open, one probe after 30 s, close on success.",
+  "openQuestions": [
+    "Should a successful probe close the breaker at once, or only after several successes?",
+    "Do any callers rely on `fetchJson` always making a request (for example, health checks)? They would need `{ noBreaker: true }`."
+  ]
+}

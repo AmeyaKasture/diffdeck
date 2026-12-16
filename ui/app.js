@@ -24,7 +24,7 @@ const S = {
   walk: null,           // index into walkthrough order
   vps: {},              // live Viewport per diagram name
   vpState: {},          // saved pan/zoom per diagram name: { key, k, x, y }
-  mode: (() => { if (location.hash === '#explain') return 'explain'; try { return localStorage.getItem('diffdeck.mode') || 'review'; } catch { return 'review'; } })(),
+  mode: (() => { if (location.hash === '#explain' || location.hash === '#design') return location.hash.slice(1); try { return localStorage.getItem('diffdeck.mode') || 'review'; } catch { return 'review'; } })(),
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -421,7 +421,7 @@ function showTip(name, id, tip, canvas, e) {
   const n = lay.nodes.find((x) => x.id === id);
   if (!n) return;
   let html = '';
-  if (name.startsWith('x-')) {
+  if (name.startsWith('x-') || name.startsWith('d-')) {
     html = Explain.tip(name, n);
     if (!html) return;
   } else if (name === 'overview') {
@@ -490,7 +490,7 @@ function onDiagramNode(name, id) {
   const lay = S[`lay_${name}`];
   const n = lay && lay.nodes.find((x) => x.id === id);
   if (!n) return;
-  if (name.startsWith('x-')) { Explain.onNode(name, n); return; }
+  if (name.startsWith('x-') || name.startsWith('d-')) { Explain.onNode(name, n); return; }
   if (name === 'overview') { if (n.card) openCard(n.card); return; }
   const card = S.data.cards.find((c) => c.id === S.openId);
   if (Number.isInteger(n.decision) && card.decisions[n.decision]) {
@@ -722,12 +722,19 @@ function renderGrid() {
     </section>`).join('');
 }
 
+// A workspace made by `diffdeck design` has no change to review or explain.
+const designOnly = () => S.data.meta.source === 'design';
+
 function modeTabs() {
   const x = S.data.explain;
+  const d = S.data.design;
   const tab = (v, label, extra = '') => `<button class="${S.mode === v ? 'on' : ''}" data-act="mode" data-v="${v}" role="tab" aria-selected="${S.mode === v}">${label}${extra}</button>`;
+  const designTab = tab('design', 'Design', d ? `<span class="n">${d.decisions.length} decision${d.decisions.length === 1 ? '' : 's'}</span>` : '<span class="n">plan a feature</span>');
+  if (designOnly()) return `<nav class="mode-tabs" role="tablist" aria-label="Page">${designTab}</nav>`;
   return `<nav class="mode-tabs" role="tablist" aria-label="Page">
     ${tab('review', 'Review', `<span class="n">${S.data.cards.length} cards</span>`)}
     ${tab('explain', 'Explain', x ? (x.stale ? '<span class="n warm">out of date</span>' : '<span class="n">design, before and after</span>') : '<span class="n">not written yet</span>')}
+    ${designTab}
   </nav>`;
 }
 
@@ -735,14 +742,15 @@ function setMode(mode) {
   S.mode = mode;
   S.walk = null;
   try { localStorage.setItem('diffdeck.mode', mode); } catch { /* ignore */ }
-  history.replaceState(null, '', mode === 'explain' ? '#explain' : location.pathname + location.search);
+  history.replaceState(null, '', mode !== 'review' ? `#${mode}` : location.pathname + location.search);
   renderPage();
   window.scrollTo(0, 0);
 }
 
 function renderPage() {
   renderTopbar();
-  if (S.mode === 'explain') {
+  if (designOnly()) S.mode = 'design';
+  if (S.mode === 'explain' || S.mode === 'design') {
     $('#page').innerHTML = modeTabs() + Explain.render();
     Explain.mount();
     return;
@@ -767,7 +775,7 @@ function mountBody() {
 
 function renderGridOnly() {
   renderTopbar();
-  if (S.mode === 'explain') return;
+  if (S.mode !== 'review') return;
   const grid = $('#grid');
   if (!grid) return;
   saveVp('overview');
@@ -1388,7 +1396,7 @@ document.addEventListener('click', (e) => {
     case 'gh-post': if (!t.disabled) ghPost(); break;
     case 'gh-reset': GH.result = null; ghCheck(); break;
     case 'mode': if (S.mode !== t.dataset.v) setMode(t.dataset.v); break;
-    default: if (act.startsWith('x-')) Explain.onAct(act, t, e);
+    default: if (act.startsWith('x-') || act.startsWith('d-')) Explain.onAct(act, t, e);
   }
 });
 
@@ -1400,6 +1408,7 @@ document.addEventListener('input', (e) => {
   if (kind === 'card') cardFb(S.openId).comment = t.value;
   else if (kind === 'decision') decisionFb(t.dataset.key).comment = t.value;
   else if (kind === 'general') S.fb.general = t.value;
+  else if (kind === 'design') { Explain.onInput(t); return; }
   scheduleSave();
 });
 
@@ -1410,7 +1419,7 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); S.composer = null; renderSheet(); }
     return;
   }
-  if (S.mode === 'explain' && Explain.onKey(e, typing)) return;
+  if (S.mode !== 'review' && Explain.onKey(e, typing)) return;
   if (e.key === 'Escape') {
     if (!$('#drawer').hidden) { $('#drawer').hidden = true; renderGridOnly(); return; }
     if (S.openId) { closeSheet(); return; }
@@ -1431,6 +1440,12 @@ document.addEventListener('keydown', (e) => {
 });
 
 
+// Following a #explain or #design link in an open page switches tabs.
+window.addEventListener('hashchange', () => {
+  const want = location.hash === '#explain' || location.hash === '#design' ? location.hash.slice(1) : location.hash ? null : 'review';
+  if (want && S.data && want !== S.mode) setMode(want);
+});
+
 /* ---------------- boot + live reload ---------------- */
 
 async function loadState(initial) {
@@ -1440,6 +1455,7 @@ async function loadState(initial) {
   const diffChanged = S.data && S.data.version.split(':')[0] !== data.version.split(':')[0];
   S.data = data;
   if (initial || diffChanged) { S.fb = data.feedback; S.focus = null; S.fileView = null; S.composer = null; }
+  if (!S.fb.design) S.fb.design = {};
   renderPage();
   if (S.openId) {
     if (data.cards.some((c) => c.id === S.openId)) renderSheet(); else closeSheet();
@@ -1460,6 +1476,7 @@ async function poll() {
       if (before[0] !== after[0]) { toast(`Round ${S.data.meta.round || ''}: the code changed`); saveNow(); }
       else if (before[1] !== after[1]) toast(S.data.breakdown ? 'Breakdown updated' : 'Diff updated');
       else if (before[3] !== after[3]) toast(S.data.explain ? 'Explanation updated' : 'The explanation has problems; see Explain');
+      else if (before[4] !== after[4]) toast(S.data.design ? 'Design updated' : 'The design has problems; see Design');
       else toast('The agent replied');
     }
   } catch { /* server stopped; keep the page as is */ }

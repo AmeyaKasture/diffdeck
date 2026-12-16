@@ -1,22 +1,35 @@
 'use strict';
 
-/* diffdeck Explain view: the design behind the change, before and after.
-   Renders S.data.explain (written by the agent from EXPLAIN_TASK.md) and
-   reuses the diagram helpers in app.js. Exposes window.Explain. */
+/* diffdeck Explain and Design views. Explain renders S.data.explain (the
+   design behind a change, before and after); Design renders S.data.design (a
+   planned feature: the workflow before and after, and a card per decision).
+   They share the architecture views, the scenario player and the code peek,
+   and reuse the diagram helpers in app.js. Exposes window.Explain. */
 
 (function () {
-  const X = {
+  // Per-tab view state; only one tab is on the page at a time.
+  const viewState = () => ({
     arch: null,         // 'before' | 'after' | 'changes'
     node: null,         // selected architecture node id
     sc: 0,              // scenario index
     side: 'after',      // scenario version shown
     step: 0,            // current scenario step
     timer: null,        // scenario autoplay
+  });
+  const X = viewState();
+  const D = { ...viewState(), viewing: {} }; // viewing: decision id -> option id shown
+  const P = {
     peek: null,         // { file, side, a, b, label, text, error, whole }
     files: new Map(),   // "side:path" -> { text } | { error }
   };
 
-  const x = () => S.data.explain;
+  const design = () => S.mode === 'design';
+  const V = () => (design() ? D : X);
+  const x = () => (design() ? S.data.design : S.data.explain);
+  // Wording that differs between explaining a change and designing a feature.
+  const W = () => (design()
+    ? { before: 'Today', after: 'With the design', changes: 'What changes', worked: 'How it works today', works: 'With the design', thing: 'the design', added: 'New in this design.', removed: 'Removed by this design.' }
+    : { before: 'Before', after: 'After', changes: 'What changed', worked: 'How it worked', works: 'How it works now', thing: 'this change', added: 'New in this change.', removed: 'Removed by this change.' });
   const card = (id) => (id ? S.data.cards.find((c) => c.id === id) : null);
   const cardNum = (id) => S.data.cards.findIndex((c) => c.id === id) + 1;
 
@@ -154,27 +167,28 @@
         <div class="x-side before"><div class="x-side-h">Before</div>${md(e.before.summary)}${bullets(e.before.problems, 'problems')}</div>
         <div class="x-side after"><div class="x-side-h">After</div>${md(e.after.summary)}${bullets(e.after.gains, 'gains')}</div></div>`;
     }
-    if (!X.arch || (X.arch === 'before' && !hasB) || (X.arch !== 'before' && !hasA)) X.arch = hasA && hasB ? 'changes' : hasA ? 'after' : 'before';
-    const views = [['before', 'Before', hasB], ['after', 'After', hasA], ['changes', 'What changed', hasA && hasB]].filter((v) => v[2]);
-    const model = archModel(X.arch);
+    if (!V().arch || (V().arch === 'before' && !hasB) || (V().arch !== 'before' && !hasA)) V().arch = hasA && hasB ? 'changes' : hasA ? 'after' : 'before';
+    const views = [['before', W().before, hasB], ['after', W().after, hasA], ['changes', W().changes, hasA && hasB]].filter((v) => v[2]);
+    const model = archModel(V().arch);
     const cnt = archCounts(model);
     const parts = [];
     if (cnt.added) parts.push(`<b class="t-add">${cnt.added} added</b>`);
     if (cnt.modified) parts.push(`<b class="t-mod">${cnt.modified} changed</b>`);
     if (cnt.removed) parts.push(`<b class="t-del">${cnt.removed} removed</b>`);
-    const hint = X.arch === 'before' ? 'The system before this change. Parts and connections that go away are marked.'
-      : X.arch === 'after' ? 'The system with this change. New and changed parts are marked.'
+    const w = W();
+    const hint = V().arch === 'before' ? `The system ${design() ? 'today' : 'before this change'}. Parts and connections that go away are marked.`
+      : V().arch === 'after' ? `The system with ${w.thing}. New and changed parts are marked.`
         : `Both versions in one picture${parts.length ? `: ${parts.join(', ')} part${cnt.added + cnt.modified + cnt.removed > 1 ? 's' : ''}` : ''}${cnt.edgesAdded || cnt.edgesRemoved ? `, ${cnt.edgesAdded} new and ${cnt.edgesRemoved} removed connection${cnt.edgesAdded + cnt.edgesRemoved === 1 ? '' : 's'}` : ''}.`;
-    const seg = `<div class="seg x-arch-seg" role="tablist">${views.map(([v, l]) => `<button class="${X.arch === v ? 'on' : ''}" data-act="x-arch" data-v="${v}" role="tab" aria-selected="${X.arch === v}">${l}</button>`).join('')}</div>`;
-    const sel = X.node && model.nodes.find((n) => n.id === X.node);
-    const detail = sel ? nodeDetail(sel) : `<div class="x-node-detail empty-hint">Click a part of the diagram to see what it does ${hasA && hasB ? 'before and after the change' : 'in this design'}.</div>`;
-    const summary = X.arch === 'before'
-      ? `<div class="x-side before"><div class="x-side-h">How it worked</div>${md(e.before.summary)}${e.before.problems && e.before.problems.length ? `<div class="x-md-h">Problems</div>${bullets(e.before.problems, 'problems')}` : ''}</div>`
-      : X.arch === 'after'
-        ? `<div class="x-side after"><div class="x-side-h">How it works now</div>${md(e.after.summary)}${e.after.gains && e.after.gains.length ? `<div class="x-md-h">Gains</div>${bullets(e.after.gains, 'gains')}` : ''}</div>`
+    const seg = `<div class="seg x-arch-seg" role="tablist">${views.map(([v, l]) => `<button class="${V().arch === v ? 'on' : ''}" data-act="x-arch" data-v="${v}" role="tab" aria-selected="${V().arch === v}">${l}</button>`).join('')}</div>`;
+    const sel = V().node && model.nodes.find((n) => n.id === V().node);
+    const detail = sel ? nodeDetail(sel) : `<div class="x-node-detail empty-hint">Click a part of the diagram to see what it does ${hasA && hasB ? `${design() ? 'today and with the design' : 'before and after the change'}` : 'in this design'}.</div>`;
+    const summary = V().arch === 'before'
+      ? `<div class="x-side before"><div class="x-side-h">${W().worked}</div>${md(e.before.summary)}${e.before.problems && e.before.problems.length ? `<div class="x-md-h">Problems</div>${bullets(e.before.problems, 'problems')}` : ''}</div>`
+      : V().arch === 'after'
+        ? `<div class="x-side after"><div class="x-side-h">${W().works}</div>${md(e.after.summary)}${e.after.gains && e.after.gains.length ? `<div class="x-md-h">Gains</div>${bullets(e.after.gains, 'gains')}` : ''}</div>`
         : `<div class="x-compare">
-            <div class="x-side before"><div class="x-side-h">Before</div>${md(e.before.summary)}${e.before.problems && e.before.problems.length ? `<div class="x-md-h">Problems</div>${bullets(e.before.problems, 'problems')}` : ''}</div>
-            <div class="x-side after"><div class="x-side-h">After</div>${md(e.after.summary)}${e.after.gains && e.after.gains.length ? `<div class="x-md-h">Gains</div>${bullets(e.after.gains, 'gains')}` : ''}</div></div>`;
+            <div class="x-side before"><div class="x-side-h">${W().before}</div>${md(e.before.summary)}${e.before.problems && e.before.problems.length ? `<div class="x-md-h">Problems</div>${bullets(e.before.problems, 'problems')}` : ''}</div>
+            <div class="x-side after"><div class="x-side-h">${W().after}</div>${md(e.after.summary)}${e.after.gains && e.after.gains.length ? `<div class="x-md-h">Gains</div>${bullets(e.after.gains, 'gains')}` : ''}</div></div>`;
     return `<div class="x-arch-head">${seg}<span class="toolbar-hint">${hint}</span></div>
       <div class="x-arch-canvas">${diagramHtml('x-arch', model, 'system', null)}</div>
       ${detail}
@@ -185,10 +199,10 @@
     const tag = CHANGE_TAG[n.change] ? `<span class="chip-inline c-${esc(n.change)}">${CHANGE_TAG[n.change]}</span>` : '';
     const both = n.inBefore && n.inAfter && n.descBefore && n.descAfter && n.descBefore !== n.descAfter;
     let body;
-    if (both) body = `<div class="x-compare tight"><div class="x-side before"><div class="x-side-h">Before</div><p>${inline(n.descBefore)}</p></div><div class="x-side after"><div class="x-side-h">After</div><p>${inline(n.descAfter)}</p></div></div>`;
+    if (both) body = `<div class="x-compare tight"><div class="x-side before"><div class="x-side-h">${W().before}</div><p>${inline(n.descBefore)}</p></div><div class="x-side after"><div class="x-side-h">${W().after}</div><p>${inline(n.descAfter)}</p></div></div>`;
     else {
-      const d = X.arch === 'before' ? n.descBefore || n.descAfter : n.descAfter || n.descBefore;
-      const note = n.change === 'added' ? 'New in this change.' : n.change === 'removed' ? 'Removed by this change.' : '';
+      const d = V().arch === 'before' ? n.descBefore || n.descAfter : n.descAfter || n.descBefore;
+      const note = n.change === 'added' ? W().added : n.change === 'removed' ? W().removed : '';
       body = `<p>${d ? inline(d) : '<span class="muted">No description.</span>'}${note ? ` <span class="muted">${note}</span>` : ''}</p>`;
     }
     return `<div class="x-node-detail"><div class="x-nd-top"><b>${esc(n.label)}</b>${n.sub ? ` <span class="muted mono">${esc(n.sub)}</span>` : ''} ${tag}
@@ -197,9 +211,9 @@
 
   function mountArch() {
     if (document.querySelector('[data-svg="x-arch"]')) {
-      mountDiagram('x-arch', `xa:${S.data.version}:${X.arch}`, { maxFit: 1.1 });
-      if (X.node) {
-        const g = document.querySelector(`[data-svg="x-arch"] .gnode[data-node="${CSS.escape(X.node)}"]`);
+      mountDiagram('x-arch', `xa:${S.mode}:${S.data.version}:${V().arch}`, { maxFit: 1.1 });
+      if (V().node) {
+        const g = document.querySelector(`[data-svg="x-arch"] .gnode[data-node="${CSS.escape(V().node)}"]`);
         if (g) g.classList.add('pulse');
       }
     }
@@ -282,7 +296,7 @@
       const y = y0 + k * rowH;
       const a = X0(index.get(st.from)), b = X0(index.get(st.to));
       const kind = st.from === st.to ? 'self' : st.kind || 'call';
-      const state = k < X.step ? 'past' : k === X.step ? 'cur' : 'future';
+      const state = k < V().step ? 'past' : k === V().step ? 'cur' : 'future';
       const cls = `sq-step k-${kind} ${state}${st.new ? ' is-new' : ''}`;
       const num = `<g class="sq-num"><circle cx="20" cy="${y - 4}" r="10"/><text x="20" y="${y}">${k + 1}</text></g>`;
       const newTag = (x0, y1) => (st.new ? `<g class="sq-new" transform="translate(${x0},${y1})"><rect width="34" height="15" rx="7.5"/><text x="17" y="11">NEW</text></g>` : '');
@@ -309,40 +323,40 @@
   }
 
   function scenarioSteps(sc) {
-    return (X.side === 'before' ? sc.before : sc.after) || [];
+    return (V().side === 'before' ? sc.before : sc.after) || [];
   }
 
   function renderScenario() {
     const list = x().scenarios;
-    if (X.sc >= list.length) X.sc = 0;
-    const sc = list[X.sc];
-    if (X.side === 'before' && !sc.before) X.side = 'after';
+    if (V().sc >= list.length) V().sc = 0;
+    const sc = list[V().sc];
+    if (V().side === 'before' && !sc.before) V().side = 'after';
     const steps = scenarioSteps(sc);
-    X.step = Math.max(0, Math.min(steps.length - 1, X.step));
-    const st = steps[X.step];
+    V().step = Math.max(0, Math.min(steps.length - 1, V().step));
+    const st = steps[V().step];
     const newCount = (sc.after || []).filter((s) => s.new).length;
     const sideSeg = `<div class="seg" role="tablist">
-      ${sc.before ? `<button class="${X.side === 'before' ? 'on' : ''}" data-act="x-side" data-v="before">Before <span class="n">${sc.before.length} steps</span></button>` : '<button disabled title="This could not happen before the change">Before <span class="n">not possible</span></button>'}
-      <button class="${X.side === 'after' ? 'on' : ''}" data-act="x-side" data-v="after">After <span class="n">${sc.after.length} steps${newCount ? `, ${newCount} new` : ''}</span></button></div>`;
+      ${sc.before ? `<button class="${V().side === 'before' ? 'on' : ''}" data-act="x-side" data-v="before">${W().before} <span class="n">${sc.before.length} steps</span></button>` : `<button disabled title="This could not happen ${design() ? 'today' : 'before the change'}">${W().before} <span class="n">not possible</span></button>`}
+      <button class="${V().side === 'after' ? 'on' : ''}" data-act="x-side" data-v="after">${W().after} <span class="n">${sc.after.length} steps${newCount ? `, ${newCount} new` : ''}</span></button></div>`;
     const player = `<div class="x-player">
-      <button class="btn btn-icon btn-ghost" data-act="x-play" data-v="first" aria-label="First step" ${X.step === 0 ? 'disabled' : ''}>⏮</button>
-      <button class="btn btn-icon btn-ghost" data-act="x-play" data-v="prev" aria-label="Previous step" ${X.step === 0 ? 'disabled' : ''}>${ICON.left}</button>
-      <button class="btn btn-sm ${X.timer ? '' : 'btn-primary'}" data-act="x-play" data-v="toggle">${X.timer ? '❚❚ Pause' : X.step >= steps.length - 1 ? '↻ Replay' : '▶ Play'}</button>
-      <button class="btn btn-icon btn-ghost" data-act="x-play" data-v="next" aria-label="Next step" ${X.step >= steps.length - 1 ? 'disabled' : ''}>${ICON.right}</button>
-      <button class="btn btn-icon btn-ghost" data-act="x-play" data-v="last" aria-label="Last step" ${X.step >= steps.length - 1 ? 'disabled' : ''}>⏭</button>
-      <span class="x-step-count">Step <b>${X.step + 1}</b> of ${steps.length}</span>
+      <button class="btn btn-icon btn-ghost" data-act="x-play" data-v="first" aria-label="First step" ${V().step === 0 ? 'disabled' : ''}>⏮</button>
+      <button class="btn btn-icon btn-ghost" data-act="x-play" data-v="prev" aria-label="Previous step" ${V().step === 0 ? 'disabled' : ''}>${ICON.left}</button>
+      <button class="btn btn-sm ${V().timer ? '' : 'btn-primary'}" data-act="x-play" data-v="toggle">${V().timer ? '❚❚ Pause' : V().step >= steps.length - 1 ? '↻ Replay' : '▶ Play'}</button>
+      <button class="btn btn-icon btn-ghost" data-act="x-play" data-v="next" aria-label="Next step" ${V().step >= steps.length - 1 ? 'disabled' : ''}>${ICON.right}</button>
+      <button class="btn btn-icon btn-ghost" data-act="x-play" data-v="last" aria-label="Last step" ${V().step >= steps.length - 1 ? 'disabled' : ''}>⏭</button>
+      <span class="x-step-count">Step <b>${V().step + 1}</b> of ${steps.length}</span>
     </div>`;
     const kindWord = { call: '', return: 'Response', error: 'Failure', self: 'Internal' }[st.from === st.to ? 'self' : st.kind || 'call'];
     const caption = `<div class="x-caption k-${esc(st.from === st.to ? 'self' : st.kind || 'call')}">
-      <div class="x-cap-top"><span class="x-cap-num">${X.step + 1}</span>${kindWord ? `<span class="x-cap-kind">${kindWord}</span>` : ''}<span class="mono x-cap-label">${esc(st.label)}</span>${st.new ? '<span class="chip-inline c-added">NEW</span>' : ''}</div>
+      <div class="x-cap-top"><span class="x-cap-num">${V().step + 1}</span>${kindWord ? `<span class="x-cap-kind">${kindWord}</span>` : ''}<span class="mono x-cap-label">${esc(st.label)}</span>${st.new ? '<span class="chip-inline c-added">NEW</span>' : ''}</div>
       ${st.note ? `<p>${inline(st.note)}</p>` : ''}
       ${st.ref ? refChips([st.ref]) : ''}
     </div>`;
     const outcome = sc.outcome && (sc.outcome.before || sc.outcome.after) ? `<div class="x-compare x-outcome">
-      ${sc.outcome.before ? `<div class="x-side before${X.side === 'before' ? ' on' : ''}"><div class="x-side-h">Outcome before</div><p>${inline(sc.outcome.before)}</p></div>` : ''}
-      ${sc.outcome.after ? `<div class="x-side after${X.side === 'after' ? ' on' : ''}"><div class="x-side-h">Outcome after</div><p>${inline(sc.outcome.after)}</p></div>` : ''}</div>` : '';
+      ${sc.outcome.before ? `<div class="x-side before${V().side === 'before' ? ' on' : ''}"><div class="x-side-h">Outcome: ${W().before.toLowerCase()}</div><p>${inline(sc.outcome.before)}</p></div>` : ''}
+      ${sc.outcome.after ? `<div class="x-side after${V().side === 'after' ? ' on' : ''}"><div class="x-side-h">Outcome: ${W().after.toLowerCase()}</div><p>${inline(sc.outcome.after)}</p></div>` : ''}</div>` : '';
     return `
-      <div class="x-sc-tabs" role="tablist">${list.map((s, i) => `<button class="${i === X.sc ? 'on' : ''}" data-act="x-sc" data-i="${i}" role="tab" aria-selected="${i === X.sc}"><span class="x-sc-n">${i + 1}</span>${esc(s.title)}</button>`).join('')}</div>
+      <div class="x-sc-tabs" role="tablist">${list.map((s, i) => `<button class="${i === V().sc ? 'on' : ''}" data-act="x-sc" data-i="${i}" role="tab" aria-selected="${i === V().sc}"><span class="x-sc-n">${i + 1}</span>${esc(s.title)}</button>`).join('')}</div>
       <div class="x-setup"><b>Setup.</b> ${inline(sc.setup)}</div>
       <div class="x-sc-bar">${sideSeg}${player}</div>
       <div class="x-sq">${(() => { const sq = sequenceSvg(sc, steps); return `<div class="x-sq-head" id="x-sq-head">${sq.head}</div><div class="x-sq-wrap" id="x-sq-wrap">${sq.body}</div>`; })()}</div>
@@ -379,17 +393,19 @@
   }
 
   function stopPlay() {
-    if (X.timer) { clearInterval(X.timer); X.timer = null; }
+    if (V().timer) { clearInterval(V().timer); V().timer = null; }
   }
 
   function play() {
-    const sc = x().scenarios[X.sc];
+    const v = V();
+    const mode = S.mode;
+    const sc = x().scenarios[v.sc];
     const n = scenarioSteps(sc).length;
-    if (X.step >= n - 1) X.step = 0;
-    X.timer = setInterval(() => {
-      if (S.mode !== 'explain' || !document.getElementById('x-scn')) { stopPlay(); return; }
-      X.step++;
-      if (X.step >= n - 1) { X.step = n - 1; stopPlay(); }
+    if (v.step >= n - 1) v.step = 0;
+    v.timer = setInterval(() => {
+      if (S.mode !== mode || !document.getElementById('x-scn')) { clearInterval(v.timer); v.timer = null; return; }
+      v.step++;
+      if (v.step >= n - 1) { v.step = n - 1; clearInterval(v.timer); v.timer = null; }
       refreshScenario();
     }, 1700);
     refreshScenario();
@@ -397,7 +413,7 @@
 
   function goStep(i) {
     stopPlay();
-    X.step = i;
+    V().step = i;
     refreshScenario();
   }
 
@@ -496,7 +512,7 @@
     return `<nav class="x-nav">${items.map(([id, l]) => `<button data-act="x-jump" data-v="${id}">${l}</button>`).join('')}</nav>`;
   }
 
-  function render() {
+  function renderExplain() {
     const e = x();
     if (!e) return renderEmpty();
     const n = (a) => (Array.isArray(a) ? a.length : 0);
@@ -522,7 +538,7 @@
       ${renderPeek()}`;
   }
 
-  function mount() {
+  function mountExplain() {
     const e = x();
     if (!e) return;
     mountArch();
@@ -530,10 +546,173 @@
     for (const sec of e.sections || []) if (sec.flow) mountDiagram(`x-sec-${sec.id}`, `xs:${S.data.version}:${sec.id}`, { maxFit: 1 });
   }
 
+  /* ---------------- design ---------------- */
+
+  const EFFORT = { small: 'small effort', medium: 'medium effort', large: 'large effort' };
+  const choice = (id) => (S.fb.design || {})[id] || {};
+  function designFb(id) {
+    S.fb.design = S.fb.design || {};
+    return (S.fb.design[id] = S.fb.design[id] || { preferred: '', comment: '' });
+  }
+  // The option that will be built: the reviewer's choice, else the recommendation.
+  const decided = (d) => d.options.find((o) => o.id === choice(d.id).preferred) || d.options.find((o) => o.id === d.recommended) || d.options[0];
+  // The option whose details and diagram are on screen.
+  const viewed = (d) => d.options.find((o) => o.id === D.viewing[d.id]) || decided(d);
+
+  function optionModel(o) {
+    return {
+      dir: 'TB',
+      nodes: o.flow.nodes.map((n) => ({ ...n, change: n.change || 'unchanged' })),
+      edges: o.flow.edges.map((e) => ({ ...e, change: e.change || 'unchanged' })),
+    };
+  }
+
+  function renderDecision(d, i) {
+    const c = choice(d.id);
+    const pick = decided(d);
+    const view = viewed(d);
+    const rec = d.options.find((o) => o.id === d.recommended);
+    const status = c.preferred && c.preferred !== d.recommended
+      ? `<span class="d-status changed">Your choice: ${esc(pick.label)}</span>`
+      : c.preferred ? `<span class="d-status ok">${ICON.check} Confirmed: ${esc(pick.label)}</span>`
+        : `<span class="d-status">Recommended: ${esc(rec ? rec.label : pick.label)}</span>`;
+    const tabs = d.options.map((o) => `<button class="d-opt${o.id === view.id ? ' on' : ''}${o.id === pick.id ? ' picked' : ''}" data-act="d-view" data-id="${esc(d.id)}" data-o="${esc(o.id)}" role="tab" aria-selected="${o.id === view.id}">
+        <span class="d-opt-label">${o.id === pick.id ? `<span class="d-pick" title="Will be built">${ICON.check}</span>` : ''}${esc(o.label)}</span>
+        <span class="d-opt-meta">${o.id === d.recommended ? '<span class="d-rec">★ recommended</span>' : ''}${o.effort ? `<span class="d-eff">${EFFORT[o.effort]}</span>` : ''}</span></button>`).join('');
+    let flow;
+    if (view.flow) {
+      const html = diagramHtml(`d-dec-${d.id}`, optionModel(view), 'logic', null);
+      const lay = S[`lay_d-dec-${d.id}`];
+      flow = `<div class="d-flow" style="--flow-h:${Math.round(Math.min(Math.max(lay.height + 24, 340), 720))}px">${html}</div>`;
+    } else flow = '<div class="d-flow none">No diagram for this option.</div>';
+    const chosen = c.preferred === view.id;
+    const button = chosen
+      ? `<button class="btn btn-sm is-approve active" data-act="d-choose" data-id="${esc(d.id)}" data-o="${esc(view.id)}" title="Click again to go back to the recommendation">${ICON.check} Chosen</button>`
+      : `<button class="btn btn-sm btn-primary" data-act="d-choose" data-id="${esc(d.id)}" data-o="${esc(view.id)}">Choose “${esc(view.label)}”</button>`;
+    const list = (items, cls) => (items.length ? `<ul class="x-md-list d-${cls}">${items.map((t) => `<li>${inline(t)}</li>`).join('')}</ul>` : '<p class="muted small">None given.</p>');
+    return `<article class="d-card" id="d-card-${esc(d.id)}" data-id="${esc(d.id)}">
+      <div class="d-head"><span class="d-num">${pad2(i + 1)}</span><h3>${esc(d.question)}</h3><span class="spacer"></span>${status}</div>
+      <div class="d-why">${md(d.why)}</div>
+      <div class="d-case"><span class="d-case-tag">Affects</span><div><b>${inline(d.case.title)}</b>${d.case.setup ? `<div class="d-case-setup">${inline(d.case.setup)}</div>` : ''}</div></div>
+      <div class="d-opts" role="tablist" aria-label="Options">${tabs}</div>
+      <div class="d-body">
+        <div class="d-detail">
+          <div class="d-opt-title">${esc(view.label)}${view.id === d.recommended ? ' <span class="d-rec">★ recommended</span>' : ''}${view.effort ? ` <span class="d-eff">${EFFORT[view.effort]}</span>` : ''}</div>
+          ${md(view.description)}
+          <div class="d-pc"><div><div class="x-md-h">Pros</div>${list(view.pros, 'pros')}</div><div><div class="x-md-h">Cons</div>${list(view.cons, 'cons')}</div></div>
+          ${refChips(view.refs)}
+          <div class="d-actions">${button}</div>
+          <textarea class="d-note" data-input="design" data-key="${esc(d.id)}" rows="2" placeholder="Note for the implementing agent (optional)">${esc(c.comment || '')}</textarea>
+        </div>
+        <div class="d-case-flow"><div class="d-flow-cap">The case with <b>${esc(view.label)}</b></div>${flow}</div>
+      </div>
+      ${d.refs && d.refs.length ? `<div class="x-foot">${refChips(d.refs)}</div>` : ''}
+    </article>`;
+  }
+
+  function mountDecision(d) {
+    const v = viewed(d);
+    if (v.flow) mountDiagram(`d-dec-${d.id}`, `dd:${S.data.version}:${d.id}:${v.id}`, { maxFit: 1 });
+  }
+
+  function refreshDecision(id) {
+    const e = x();
+    const i = e.decisions.findIndex((k) => k.id === id);
+    const el = document.getElementById(`d-card-${id}`);
+    if (i < 0 || !el) return;
+    el.outerHTML = renderDecision(e.decisions[i], i);
+    mountDecision(e.decisions[i]);
+    const tally = document.getElementById('d-tally');
+    if (tally) tally.innerHTML = designTally(e);
+  }
+
+  function designTally(e) {
+    const changed = e.decisions.filter((d) => choice(d.id).preferred && choice(d.id).preferred !== d.recommended).length;
+    const confirmed = e.decisions.filter((d) => choice(d.id).preferred === d.recommended).length;
+    return `<b>${e.decisions.length}</b> decisions${changed ? ` · <b>${changed}</b> changed by you` : ''}${confirmed ? ` · <b>${confirmed}</b> confirmed` : ''}`;
+  }
+
+  function renderDesignEmpty() {
+    const errs = S.data.designErrors || [];
+    if (errs.length) {
+      return `<div class="callout error">${ICON.alert}<div class="callout-body"><b>The design in <code>.diffdeck/design.json</code> has problems.</b> Ask the agent to run <code>diffdeck validate</code> and fix:
+        <ul>${errs.slice(0, 10).map((e) => `<li>${esc(e)}</li>`).join('')}</ul></div></div>`;
+    }
+    return `<section class="x-empty">
+      <div class="eyebrow">Design</div>
+      <h1>Design a feature before it is built</h1>
+      <p>Tell your agent what you are planning. It asks whether you have a workflow in mind (and proposes one if not), reads the code, and lays the design out here:</p>
+      <ul class="x-empty-list">
+        <li><b>The workflow</b>, step by step, and the system <b>today and with the design</b></li>
+        <li><b>A card per decision</b>: the options with pros, cons and effort, and a diagram of the case it affects for each option</li>
+        <li><b>Your choices</b>: pick options and add notes, then <b>Hand off to agent</b> to build it as chosen</li>
+      </ul>
+      <p>Ask your coding agent:</p>
+      <div class="x-empty-cmds">
+        <code>/diffdeck-design</code><button class="btn btn-sm" data-act="copy" data-text="/diffdeck-design">${ICON.copy} Copy</button>
+        <span class="muted">or, for agents without slash commands,</span>
+        <code>Follow .diffdeck/DESIGN_TASK.md</code><button class="btn btn-sm" data-act="copy" data-text="Follow .diffdeck/DESIGN_TASK.md">${ICON.copy} Copy</button>
+      </div>
+      <p class="muted">This page updates by itself when the design is written.</p>
+    </section>`;
+  }
+
+  function renderDesign() {
+    const e = x();
+    if (!e) return renderDesignEmpty();
+    const head = (id, num, title, sub) => `<div class="x-h" id="${id}"><span class="x-h-num">${num}</span><div><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ''}</div></div>`;
+    let i = 0;
+    const num = () => pad2(++i);
+    const items = [['d-workflow-sec', 'Workflow'], ['x-arch-sec', 'Today and with the design']];
+    if (e.scenarios && e.scenarios.length) items.push(['x-scenarios', 'Scenarios']);
+    items.push(['d-decisions', 'Decisions']);
+    if (e.plan) items.push(['d-plan', 'Plan']);
+    if (e.openQuestions && e.openQuestions.length) items.push(['d-questions', 'Open questions']);
+    const user = e.workflow.source === 'user';
+    return `
+      <section class="x-hero">
+        <div class="eyebrow">Design · ${esc(S.data.meta.repo || '')}</div>
+        <h1>${esc(e.title)}</h1>
+        <div class="d-feature"><span class="d-feature-tag">Feature</span>${md(e.feature)}</div>
+        <div class="x-tldr"><span class="x-tldr-tag">TL;DR</span>${md(e.tldr)}</div>
+        <div class="hero-meta"><span id="d-tally">${designTally(e)}</span><span>workflow ${user ? 'from you' : 'proposed by the agent'}</span></div>
+      </section>
+      ${e.stale ? `<div class="callout warn">${ICON.alert}<div class="callout-body"><b>This design may be out of date.</b> ${inline(e.stale)}</div></div>` : ''}
+      <nav class="x-nav">${items.map(([id, l]) => `<button data-act="x-jump" data-v="${id}">${l}</button>`).join('')}</nav>
+      <section class="x-block">${head('d-workflow-sec', num(), 'The workflow', user ? 'As you described it.' : 'You had no workflow in mind, so the agent proposes this one.')}
+        <div class="d-workflow" id="d-workflow"><span class="d-source ${user ? 'user' : 'proposed'}">${user ? 'You described this workflow' : 'Proposed by the agent'}</span><h3>${esc(e.workflow.name)}</h3>${md(e.workflow.steps)}</div></section>
+      <section class="x-block">${head('x-arch-sec', num(), 'Today and with the design', 'The parts of the system involved, as they are now and as the design changes them.')}<div id="x-arch">${renderArch()}</div></section>
+      ${e.scenarios && e.scenarios.length ? `<section class="x-block">${head('x-scenarios', num(), 'Scenarios', 'The workflow played step by step, today and with the design.')}<div id="x-scn" class="x-scn">${renderScenario()}</div></section>` : ''}
+      <section class="x-block">${head('d-decisions', num(), 'Decisions', 'One card per choice. Switch options to see how the case flows with each; choose one, or leave the recommendation.')}
+        ${e.decisions.map(renderDecision).join('')}
+        <div class="callout">${ICON.fork}<div class="callout-body"><b>Ready to build?</b> Click <b>Hand off to agent</b> at the top and run <code>/diffdeck-apply</code>: the agent implements the design with the options chosen here, and the recommendation wherever you did not choose.</div></div>
+      </section>
+      ${e.plan ? `<section class="x-block">${head('d-plan', num(), 'Implementation plan', 'Assuming the recommended options.')}<div class="d-plan">${md(e.plan)}</div></section>` : ''}
+      ${e.openQuestions && e.openQuestions.length ? `<section class="x-block">${head('d-questions', num(), 'Open questions', 'What only you can answer.')}<ul class="x-md-list d-questions">${e.openQuestions.map((q) => `<li>${inline(q)}</li>`).join('')}</ul></section>` : ''}
+      ${renderPeek()}`;
+  }
+
+  function mountDesign() {
+    const e = x();
+    if (!e) return;
+    mountArch();
+    syncHeads();
+    e.decisions.forEach(mountDecision);
+  }
+
+  const render = () => (design() ? renderDesign() : renderExplain());
+  const mount = () => (design() ? mountDesign() : mountExplain());
+
+  function onInput(t) {
+    if (t.dataset.input !== 'design') return;
+    designFb(t.dataset.key).comment = t.value;
+    scheduleSave();
+  }
+
   /* ---------------- code peek ---------------- */
 
   function renderPeek() {
-    const p = X.peek;
+    const p = P.peek;
     if (!p) return '<div id="x-peek"></div>';
     const where = `${esc(p.file)}:${p.a}${p.b !== p.a ? `–${p.b}` : ''}`;
     let body;
@@ -562,29 +741,29 @@
     if (!el) return;
     el.outerHTML = renderPeek();
     const f = document.querySelector('.x-peek .focus');
-    if (f && !X.peek.whole) f.scrollIntoView({ block: 'center' });
+    if (f && !P.peek.whole) f.scrollIntoView({ block: 'center' });
     else if (f) f.scrollIntoView({ block: 'center' });
   }
 
   async function openPeek(ref) {
     const side = ref.side === 'old' ? 'old' : 'new';
-    X.peek = { file: ref.file, side, a: ref.lines[0], b: ref.lines[1], label: ref.label || '', text: null, error: null, whole: false };
+    P.peek = { file: ref.file, side, a: ref.lines[0], b: ref.lines[1], label: ref.label || '', text: null, error: null, whole: false };
     const key = `${side}:${ref.file}`;
-    if (X.files.has(key)) Object.assign(X.peek, X.files.get(key));
+    if (P.files.has(key)) Object.assign(P.peek, P.files.get(key));
     refreshPeek();
-    if (X.files.has(key)) return;
+    if (P.files.has(key)) return;
     let got;
     try {
       const res = await fetch(`api/file?path=${encodeURIComponent(ref.file)}&side=${side}`);
       const body = await res.json();
       got = res.ok ? { text: body.text } : { error: body.error || res.statusText };
     } catch (e) { got = { error: e.message }; }
-    if (got.text != null) X.files.set(key, got);
-    if (X.peek && X.peek.file === ref.file && X.peek.side === side) { Object.assign(X.peek, got); refreshPeek(); }
+    if (got.text != null) P.files.set(key, got);
+    if (P.peek && P.peek.file === ref.file && P.peek.side === side) { Object.assign(P.peek, got); refreshPeek(); }
   }
 
   function closePeek() {
-    X.peek = null;
+    P.peek = null;
     refreshPeek();
   }
 
@@ -592,22 +771,31 @@
 
   function onAct(act, t) {
     switch (act) {
-      case 'x-arch': X.arch = t.dataset.v; refreshArch(); break;
-      case 'x-node-close': X.node = null; refreshArch(); break;
-      case 'x-sc': stopPlay(); X.sc = Number(t.dataset.i); X.step = 0; X.side = 'after'; refreshScenario(false); break;
-      case 'x-side': stopPlay(); X.side = t.dataset.v; X.step = 0; refreshScenario(false); break;
+      case 'x-arch': V().arch = t.dataset.v; refreshArch(); break;
+      case 'x-node-close': V().node = null; refreshArch(); break;
+      case 'x-sc': stopPlay(); V().sc = Number(t.dataset.i); V().step = 0; V().side = 'after'; refreshScenario(false); break;
+      case 'x-side': stopPlay(); V().side = t.dataset.v; V().step = 0; refreshScenario(false); break;
       case 'x-step': goStep(Number(t.dataset.i)); break;
       case 'x-play': {
-        const n = scenarioSteps(x().scenarios[X.sc]).length;
+        const n = scenarioSteps(x().scenarios[V().sc]).length;
         const v = t.dataset.v;
-        if (v === 'toggle') { if (X.timer) { stopPlay(); refreshScenario(false); } else play(); }
-        else goStep(v === 'first' ? 0 : v === 'last' ? n - 1 : Math.max(0, Math.min(n - 1, X.step + (v === 'next' ? 1 : -1))));
+        if (v === 'toggle') { if (V().timer) { stopPlay(); refreshScenario(false); } else play(); }
+        else goStep(v === 'first' ? 0 : v === 'last' ? n - 1 : Math.max(0, Math.min(n - 1, V().step + (v === 'next' ? 1 : -1))));
         break;
       }
       case 'x-peek': try { openPeek(JSON.parse(t.dataset.ref)); } catch { /* bad ref */ } break;
       case 'x-peek-close': closePeek(); break;
-      case 'x-peek-whole': if (X.peek) { X.peek.whole = true; refreshPeek(); } break;
+      case 'x-peek-whole': if (P.peek) { P.peek.whole = true; refreshPeek(); } break;
       case 'x-card': stopPlay(); setMode('review'); openCard(t.dataset.id); break;
+      case 'd-view': D.viewing[t.dataset.id] = t.dataset.o; refreshDecision(t.dataset.id); break;
+      case 'd-choose': {
+        const f = designFb(t.dataset.id);
+        f.preferred = f.preferred === t.dataset.o ? '' : t.dataset.o;
+        D.viewing[t.dataset.id] = t.dataset.o;
+        refreshDecision(t.dataset.id);
+        scheduleSave();
+        break;
+      }
       case 'x-jump': {
         const el = document.getElementById(t.dataset.v);
         if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -617,14 +805,14 @@
   }
 
   function onNode(name, n) {
-    if (name === 'x-arch') { X.node = X.node === n.id ? null : n.id; refreshArch(); return; }
+    if (name === 'x-arch') { V().node = V().node === n.id ? null : n.id; refreshArch(); return; }
     if (n.ref) openPeek(n.ref);
   }
 
   function tip(name, n) {
     const tag = CHANGE_TAG[n.change] ? ` <span class="chip-inline c-${esc(n.change)}">${CHANGE_TAG[n.change]}</span>` : '';
     if (name === 'x-arch') {
-      const d = X.arch === 'before' ? n.descBefore || n.descAfter : n.descAfter || n.descBefore;
+      const d = V().arch === 'before' ? n.descBefore || n.descAfter : n.descAfter || n.descBefore;
       return `<b>${esc(n.label)}</b>${tag}${n.sub ? `<p class="mono">${esc(n.sub)}</p>` : ''}${d ? `<p>${inline(d.length > 240 ? d.slice(0, 240) + '…' : d)}</p>` : ''}<div class="tip-foot"><span class="go">Click for details →</span></div>`;
     }
     return `<b>${esc(n.label)}</b>${tag}${n.ref ? `<p class="mono">${esc(refLabel(n.ref))}</p><div class="tip-foot"><span class="go">Click to see the code →</span></div>` : '<p class="muted">No code is linked to this step.</p>'}`;
@@ -632,19 +820,19 @@
 
   // Returns true when the key was handled.
   function onKey(e, typing) {
-    if (e.key === 'Escape' && X.peek) { closePeek(); return true; }
-    if (typing || X.peek || !x()) return false;
+    if (e.key === 'Escape' && P.peek) { closePeek(); return true; }
+    if (typing || P.peek || !x()) return false;
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
       const box = document.getElementById('x-scn');
       const r = box && box.getBoundingClientRect();
       if (!r || r.bottom < 0 || r.top > window.innerHeight) return false;
-      const n = scenarioSteps(x().scenarios[X.sc]).length;
-      goStep(Math.max(0, Math.min(n - 1, X.step + (e.key === 'ArrowRight' ? 1 : -1))));
+      const n = scenarioSteps(x().scenarios[V().sc]).length;
+      goStep(Math.max(0, Math.min(n - 1, V().step + (e.key === 'ArrowRight' ? 1 : -1))));
       e.preventDefault();
       return true;
     }
     return false;
   }
 
-  window.Explain = { render, mount, onAct, onNode, tip, onKey };
+  window.Explain = { render, mount, onAct, onNode, tip, onKey, onInput };
 })();

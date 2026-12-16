@@ -440,6 +440,76 @@ test('api/file serves tracked files outside the diff, never untracked ones', asy
   done();
 });
 
+test('design: the demo design is valid; mistakes are reported', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const { check } = require('../lib/design');
+  const demo = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'demo', 'design.json'), 'utf8'));
+  const ok = check(demo, null);
+  assert.deepStrictEqual(ok.errors, []);
+  assert.deepStrictEqual(ok.warnings, []);
+  const bad = JSON.parse(JSON.stringify(demo));
+  bad.workflow.source = 'mine';
+  bad.decisions[0].recommended = 'nope';
+  bad.decisions[1].options = [bad.decisions[1].options[0]];
+  delete bad.decisions[2].options[1].flow;
+  bad.decisions[2].options[0].flow.edges.push({ from: 's', to: 'ghost' });
+  const r = check(bad, null);
+  const all = r.errors.join('\n');
+  assert.match(all, /workflow\.source: "user"/);
+  assert.match(all, /decisions\[0\]\.recommended: no option with id "nope"/);
+  assert.match(all, /decisions\[1\]\.options: at least two options required/);
+  assert.match(all, /decisions\[2\]\.options\[0\]\.flow\.edges\[\d+\]\.to: unknown node "ghost"/);
+  assert.match(r.warnings.join('\n'), /decisions\[2\]\.options\[1\]\.flow: missing/);
+  assert.match(check({ ...demo, decisions: [] }, null).errors.join('\n'), /decisions: at least one decision required/);
+});
+
+test('design: a design-only workspace, choices in feedback.md, kept across a later prepare', async () => {
+  const { tmp, git, write, fs, path, done } = gitRepo();
+  git(tmp, 'init', '-q', '-b', 'main');
+  write(tmp, 'a.txt', lines(5));
+  git(tmp, 'add', '.'); git(tmp, 'commit', '-qm', 'base');
+  delete require.cache[require.resolve('../lib/source')];
+  const { prepareDesign, prepare } = require('../lib/source');
+  const { repoApp } = require('../lib/server');
+  const { dir, meta, fresh } = prepareDesign(tmp);
+  assert.ok(fresh);
+  assert.strictEqual(meta.source, 'design');
+  assert.ok(fs.existsSync(path.join(dir, 'DESIGN_TASK.md')) && fs.existsSync(path.join(dir, 'design.schema.json')));
+  assert.strictEqual(git(tmp, 'status', '--porcelain'), '', '.diffdeck stays out of git status');
+  const design = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'demo', 'design.json'), 'utf8'));
+  fs.writeFileSync(path.join(dir, 'design.json'), JSON.stringify(design));
+
+  const handle = repoApp(dir);
+  const call = (method, sub, body) => new Promise((resolve) => {
+    const req = new (require('events'))();
+    Object.assign(req, { method, headers: { 'content-type': 'application/json' } });
+    const res = { writeHead(status) { this.status = status; }, end(b) { resolve({ status: this.status, body: JSON.parse(b) }); } };
+    handle(req, res, sub, new URLSearchParams());
+    if (body !== undefined) { req.emit('data', Buffer.from(JSON.stringify(body))); req.emit('end'); }
+  });
+  const state = (await call('GET', '/api/state')).body;
+  assert.strictEqual(state.design.title, design.title);
+  assert.deepStrictEqual(state.designErrors, []);
+  const saved = await call('POST', '/api/feedback', { design: { scope: { preferred: 'per-url', comment: 'partial outages matter more' }, 'bad id!': { preferred: 'x' } } });
+  assert.strictEqual(saved.status, 200);
+  const md = fs.readFileSync(path.join(dir, 'feedback.md'), 'utf8');
+  assert.match(md, /## Design choices: A circuit breaker for fetchJson/);
+  assert.match(md, /Build: \*\*One breaker per URL\*\*: \*\*chosen by the reviewer\*\*/);
+  assert.match(md, /Build: \*\*A call that fails after retries\*\*: the recommended option \(the reviewer did not change it\)/);
+  assert.match(md, /Reviewer note: partial outages matter more/);
+  assert.match(md, /skip `diffdeck refresh`/);
+  assert.doesNotMatch(md, /## Requested changes/, 'a design-only workspace has no review sections');
+  assert.ok(!JSON.parse(fs.readFileSync(path.join(dir, 'feedback.json'), 'utf8')).design['bad id!']);
+
+  // Reviewing a real change later keeps the design and the choices made on it.
+  write(tmp, 'a.txt', lines(5, { 2: 'x' }));
+  prepare(tmp, {});
+  assert.ok(fs.existsSync(path.join(dir, 'design.json')));
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'feedback.json'), 'utf8')).design.scope.preferred, 'per-url');
+  done();
+});
+
 test('release notes: one per version, shown once after an upgrade', () => {
   const fs = require('fs');
   const os = require('os');

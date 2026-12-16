@@ -18,6 +18,9 @@
       <div class="topbar-spacer"></div>
       <span class="save-state" id="save-state" aria-live="polite"></span>
       <div class="progress" id="progress" title="Cards reviewed"></div>
+      <button class="btn btn-ghost agent-btn" id="agent-btn" type="button" data-act="a-panel" title="Queries and hand-off to your agent">
+        <span class="dot"></span><span class="lbl">Agent</span> <span class="count-badge" hidden></span>
+      </button>
       <button class="btn" id="handoff-btn" type="button" data-act="finish" data-v="agent" title="Your coding agent implements the feedback">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="2.5" y="4" width="11" height="8.5" rx="2.5"/><path d="M8 1.5V4M5.5 8h.01M10.5 8h.01"/></svg>
         <span class="lbl">Hand off to agent</span> <span class="count-badge" id="handoff-count" hidden></span>
@@ -35,10 +38,12 @@
 
   <div class="sheet-backdrop" id="sheet" hidden></div>
   <aside class="drawer" id="drawer" hidden aria-label="Finish review"></aside>
+  <aside class="apanel" id="apanel" hidden aria-label="Agent"></aside>
   <div class="toast" id="toast" role="status" hidden></div>
 
   <script src="graph.js"></script>
   <script src="app.js"></script>
   <script src="explain.js"></script>
+  <script src="agent.js"></script>
 </body>
 </html>

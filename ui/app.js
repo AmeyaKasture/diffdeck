@@ -24,6 +24,7 @@ const S = {
   walk: null,           // index into walkthrough order
   vps: {},              // live Viewport per diagram name
   vpState: {},          // saved pan/zoom per diagram name: { key, k, x, y }
+  drafts: {},           // unsent text in ask boxes, by data-draft key
   mode: (() => { if (location.hash === '#explain' || location.hash === '#design') return location.hash.slice(1); try { return localStorage.getItem('diffdeck.mode') || 'review'; } catch { return 'review'; } })(),
 };
 
@@ -562,6 +563,7 @@ function renderFileView(fv) {
 
 function renderTopbar() {
   const { meta, cards } = S.data;
+  Agent.topbarButton();
   $('#source-chip').textContent = `${meta.repo} · ${meta.label}`;
   const ok = cards.filter((c) => cardStatus(c.id) === 'approved').length;
   const ch = cards.filter((c) => cardStatus(c.id) === 'changes').length;
@@ -844,8 +846,9 @@ function renderSide(card) {
         <button class="btn is-approve ${c.status === 'approved' ? 'active' : ''}" data-act="status" data-v="approved">${ICON.check} Approve</button>
         <button class="btn is-changes ${c.status === 'changes' ? 'active' : ''}" data-act="status" data-v="changes">${ICON.alert} Request changes</button>
       </div>
-      <textarea class="note" rows="3" data-input="card" placeholder="Comment on this card as a whole…">${esc(c.comment)}</textarea>
-    </div>`;
+      <textarea class="note" rows="3" data-input="card" placeholder="Comment on this card as a whole (sent with Hand off)…">${esc(c.comment)}</textarea>
+    </div>
+    <div class="side-sec"><h4>Ask the agent</h4>${Agent.section({ type: 'card', cardId: card.id }, 'Ask about this card…')}</div>`;
 }
 
 function commentsAt(file, side, line) {
@@ -869,14 +872,19 @@ function renderCommentRows(card, file, side, line) {
   }
   if (S.composer && S.composer.key === key) {
     const existing = S.composer.editId ? S.fb.lines.find((l) => l.id === S.composer.editId) : null;
-    const q = S.composer.kind === 'question';
-    out += `<tr class="cmt"><td colspan="4"><div class="cbox${q ? ' is-question' : ''}">
-      <div class="who">${existing ? 'Edit' : 'New'} <span class="seg seg-sm"><button class="${q ? '' : 'on'}" data-act="c-kind" data-v="change">Request a change</button><button class="${q ? 'on' : ''}" data-act="c-kind" data-v="question">Ask a question</button></span> <span class="where">${esc(file)}:${line}</span></div>
-      <textarea class="note" id="composer" rows="3" placeholder="${q ? 'What do you want to know? The agent answers without changing code.' : 'What should change here?'} ⌘↵ to save">${esc(S.composer.draft != null ? S.composer.draft : existing ? existing.comment : '')}</textarea>
-      <div class="actions"><button class="btn btn-sm btn-primary" data-act="save-c">${q ? 'Save question' : 'Save note'}</button><button class="btn btn-sm btn-ghost" data-act="cancel-c">Cancel</button></div>
+    const legacy = S.composer.kind === 'question';
+    const q = S.composer.kind === 'query' && !existing;
+    const text = esc(S.composer.draft != null ? S.composer.draft : existing ? existing.comment : '');
+    const kinds = existing ? '' : `<span class="seg seg-sm"><button class="${q ? '' : 'on'}" data-act="c-kind" data-v="change" title="An implementation comment, sent with Hand off">Comment</button><button class="${q ? 'on' : ''}" data-act="c-kind" data-v="query" title="Ask the agent; it answers here in a thread">Query</button></span>`;
+    out += `<tr class="cmt"><td colspan="4"><div class="cbox${q || legacy ? ' is-query' : ''}">
+      <div class="who">${existing ? 'Edit' : 'New'} ${kinds} <span class="where">${esc(file)}:${line}</span></div>
+      ${q ? `<div class="ask-row"><textarea class="note" id="composer" rows="2" placeholder="Ask the agent about this line. It answers here; no code changes. ⌘↵ to send">${text}</textarea><button class="ask-send" data-act="save-c" aria-label="Ask the agent" title="Ask the agent (⌘↵)">➤</button></div>
+      <div class="actions"><button class="btn btn-sm btn-ghost" data-act="cancel-c">Cancel</button></div>`
+    : `<textarea class="note" id="composer" rows="3" placeholder="What should change here? Sent to the agent with Hand off. ⌘↵ to save">${text}</textarea>
+      <div class="actions"><button class="btn btn-sm btn-primary" data-act="save-c">Save comment</button><button class="btn btn-sm btn-ghost" data-act="cancel-c">Cancel</button></div>`}
     </div></td></tr>`;
   }
-  return out;
+  return out + Agent.lineRows(file, side, line);
 }
 
 function renderFileDiff(card, path, hunkIdxs) {
@@ -1041,7 +1049,8 @@ function agentPanel() {
   const generic = 'Read .diffdeck/feedback.md: implement every requested change, answer the questions in .diffdeck/replies.json, leave approved cards untouched, then run diffdeck refresh.';
   const prompts = [['Claude Code', '/diffdeck-apply'], ['Cursor', '/diffdeck-apply'], ['OpenCode', '/diffdeck-apply'], ['Any agent', generic]];
   return `
-    <h4>Tell your agent</h4>
+    <div class="callout" style="margin:0 0 12px">${ICON.fork}<div class="callout-body"><b>Skip the terminal:</b> connect diffdeck's MCP server once and run <code>/diffdeck-listen</code>; then <b>Hand off</b> and queries go straight to your agent. Open <b>Agent</b> at the top for the steps.</div></div>
+    <h4>Or tell your agent</h4>
     ${prompts.map(([a, p]) => `<div class="prompt-row"><span class="agent">${a}</span><code title="${esc(p)}">${esc(p)}</code><button class="btn btn-sm" data-act="copy" data-text="${esc(p)}">${ICON.copy} Copy</button></div>`).join('')}
     <p class="muted-note">Slash commands need <code>diffdeck init</code> once per repo. Feedback is saved continuously to <code>${esc(S.data.paths.feedback)}</code>.</p>
     <h4>feedback.md preview</h4>
@@ -1280,6 +1289,12 @@ function commitComposer() {
   if (!ta || !S.composer) return;
   const text = ta.value.trim();
   const c = S.composer;
+  if (!c.editId && c.kind === 'query') {
+    S.composer = null;
+    renderSheet();
+    if (text) Agent.askLine({ type: 'line', cardId: S.openId, file: c.file, side: c.side, line: c.line, code: c.code }, text);
+    return;
+  }
   if (c.editId) {
     const l = S.fb.lines.find((x) => x.id === c.editId);
     if (l) { l.comment = text; l.kind = c.kind === 'question' ? 'question' : 'change'; }
@@ -1301,7 +1316,10 @@ document.addEventListener('click', (e) => {
   const act = t.dataset.act;
   switch (act) {
     case 'open': openCard(t.dataset.id); break;
-    case 'finish': openDrawer(t.dataset.v); break;
+    case 'finish':
+      // A connected agent takes the hand-off directly; otherwise show how to run it.
+      if (t.dataset.v === 'agent' && S.data.agent && S.data.agent.connected) Agent.handOff(); else openDrawer(t.dataset.v);
+      break;
     case 'gnode': {
       const name = t.closest('svg').dataset.svg;
       if (S.vps[name] && S.vps[name].moved) break;
@@ -1396,13 +1414,17 @@ document.addEventListener('click', (e) => {
     case 'gh-post': if (!t.disabled) ghPost(); break;
     case 'gh-reset': GH.result = null; ghCheck(); break;
     case 'mode': if (S.mode !== t.dataset.v) setMode(t.dataset.v); break;
-    default: if (act.startsWith('x-') || act.startsWith('d-')) Explain.onAct(act, t, e);
+    default:
+      if (act.startsWith('x-') || act.startsWith('d-')) Explain.onAct(act, t, e);
+      else if (act.startsWith('a-')) Agent.onAct(act, t, e);
   }
 });
 
 document.addEventListener('input', (e) => {
   const t = e.target;
   if (t.id === 'search') { S.filter.q = t.value; renderGridOnly(); return; }
+  if (t.dataset && t.dataset.draft) { S.drafts[t.dataset.draft] = t.value; return; }
+  if (t.id === 'composer' && S.composer) S.composer.draft = t.value;
   const kind = t.dataset && t.dataset.input;
   if (!kind) return;
   if (kind === 'card') cardFb(S.openId).comment = t.value;
@@ -1414,6 +1436,7 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('keydown', (e) => {
   const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement && document.activeElement.tagName);
+  if (Agent.onKey(e)) return;
   if (e.target.id === 'composer') {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); commitComposer(); }
     if (e.key === 'Escape') { e.preventDefault(); S.composer = null; renderSheet(); }
@@ -1456,11 +1479,27 @@ async function loadState(initial) {
   S.data = data;
   if (initial || diffChanged) { S.fb = data.feedback; S.focus = null; S.fileView = null; S.composer = null; }
   if (!S.fb.design) S.fb.design = {};
-  renderPage();
-  if (S.openId) {
-    if (data.cards.some((c) => c.id === S.openId)) renderSheet(); else closeSheet();
-  }
+  keepFocus(() => {
+    renderPage();
+    if (S.openId) {
+      if (data.cards.some((c) => c.id === S.openId)) renderSheet(); else closeSheet();
+    }
+    Agent.renderPanel();
+  });
 }
+
+// Live updates re-render the page; keep the caret where the reviewer was typing.
+function keepFocus(fn) {
+  const el = document.activeElement;
+  const key = el && el.dataset && el.dataset.draft ? `[data-draft="${CSS.escape(el.dataset.draft)}"]` : el && el.id === 'composer' ? '#composer' : null;
+  const sel = key ? [el.selectionStart, el.selectionEnd] : null;
+  fn();
+  if (!key) return;
+  const again = document.querySelector(key);
+  if (again && again !== document.activeElement) { again.focus(); try { again.setSelectionRange(sel[0], sel[1]); } catch { /* not a text box */ } }
+}
+
+const answered = (data) => (data.agent ? data.agent.threads.reduce((n, t) => n + t.messages.filter((m) => m.from === 'agent').length, 0) : 0);
 
 async function poll() {
   try {
@@ -1471,12 +1510,16 @@ async function poll() {
     if (ui) S.ui = ui;
     if (S.data && version !== S.data.version) {
       const before = S.data.version.split(':');
+      const answeredBefore = answered(S.data);
       await loadState(false);
       const after = S.data.version.split(':');
       if (before[0] !== after[0]) { toast(`Round ${S.data.meta.round || ''}: the code changed`); saveNow(); }
       else if (before[1] !== after[1]) toast(S.data.breakdown ? 'Breakdown updated' : 'Diff updated');
       else if (before[3] !== after[3]) toast(S.data.explain ? 'Explanation updated' : 'The explanation has problems; see Explain');
       else if (before[4] !== after[4]) toast(S.data.design ? 'Design updated' : 'The design has problems; see Design');
+      else if (before[5] !== after[5] && answered(S.data) > answeredBefore) toast('The agent answered a query');
+      else if (before[6] !== after[6]) { const h = S.data.agent.items.find((i) => i.type === 'handoff'); if (h && ['working', 'done', 'failed'].includes(h.status)) toast(`Hand-off: ${h.status === 'working' ? 'the agent is working on it' : h.status === 'done' ? 'done' : 'the agent could not finish'}`); }
+      else if (before[7] !== after[7]) toast(S.data.agent.connected ? 'Agent connected' : 'Agent disconnected');
       else toast('The agent replied');
     }
   } catch { /* server stopped; keep the page as is */ }

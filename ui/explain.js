@@ -602,7 +602,8 @@
           <div class="d-pc"><div><div class="x-md-h">Pros</div>${list(view.pros, 'pros')}</div><div><div class="x-md-h">Cons</div>${list(view.cons, 'cons')}</div></div>
           ${refChips(view.refs)}
           <div class="d-actions">${button}</div>
-          <textarea class="d-note" data-input="design" data-key="${esc(d.id)}" rows="2" placeholder="Note for the implementing agent (optional)">${esc(c.comment || '')}</textarea>
+          <textarea class="d-note" data-input="design" data-key="${esc(d.id)}" rows="2" placeholder="Comment for the implementing agent, sent with Hand off (optional)">${esc(c.comment || '')}</textarea>
+          <div class="d-ask"><div class="x-md-h">Ask the agent</div>${Agent.section({ type: 'design', decision: d.id }, 'Ask about this decision…')}</div>
         </div>
         <div class="d-case-flow"><div class="d-flow-cap">The case with <b>${esc(view.label)}</b></div>${flow}</div>
       </div>
@@ -834,5 +835,5 @@
     return false;
   }
 
-  window.Explain = { render, mount, onAct, onNode, tip, onKey, onInput };
+  window.Explain = { render, mount, onAct, onNode, tip, onKey, onInput, md };
 })();

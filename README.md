@@ -30,6 +30,7 @@ Runs on your machine. No dependencies. Node 18+.
   - [4. Finish the review](#4-finish-the-review)
   - [Explain the design](#explain-the-design)
   - [Design a feature](#design-a-feature)
+  - [Work from the page: queries and one-click hand-off](#work-from-the-page-queries-and-one-click-hand-off)
   - [Review rounds](#review-rounds)
   - [Reviewing several repositories](#reviewing-several-repositories)
 - [Commands](#commands)
@@ -350,6 +351,42 @@ On each card, **choose** an option (or leave the recommendation) and add a note 
 choices go into `feedback.md`; **Hand off to agent** and `/diffdeck-apply` build the design as
 chosen.
 
+### Work from the page: queries and one-click hand-off
+
+Connect your agent once, and you never have to switch to the terminal to say "apply".
+
+**Set up, once**
+
+```sh
+diffdeck init                     # prints the exact command for your install, e.g.
+claude mcp add --scope user diffdeck -- diffdeck mcp
+```
+
+Then, in your agent, run `/diffdeck-listen`. It waits for you, and **Esc** in the agent stops it.
+
+**Two kinds of note, everywhere**
+
+- **Comment**: an implementation note. Collected and sent with **Hand off**.
+- **Query**: a question. The agent answers in a small chat thread right there; follow up with
+  **Enter**. Ask about a line (choose **Query** in the comment box), a card, a design decision,
+  or the whole review (in the **Agent** panel).
+
+**Hand off with one click**
+
+- **Hand off to agent** sends your comments and choices straight to the listening agent.
+- The **Agent** panel (top right) shows whether an agent is connected, the hand-off's progress
+  (picked up, working, done or failed, with the agent's summary) and every query thread.
+- Without a connected agent, **Hand off** still shows the terminal instructions, as before.
+
+**How it works**
+
+- `diffdeck mcp` is a small MCP server built into diffdeck: JSON-RPC over stdio, no SDK and no
+  dependencies. Its tools are `diffdeck_wait` (wait for the next query or hand-off; interruptible,
+  returns after a timeout), `diffdeck_reply` and `diffdeck_status`.
+- The page and the agent meet in the local diffdeck server, which is the only writer of
+  `threads.json` and `inbox.json`. A waiting agent holds one open request and is woken the moment
+  you click, with no polling.
+
 ### Review rounds
 
 After the code changes, collect the same PR, branch or commit again:
@@ -451,6 +488,7 @@ diffdeck review a1b2c3d
 | `diffdeck prepare <target>` | Collect the diff only (this is what agents run) |
 | `diffdeck refresh` | Collect the same PR, branch or commit again after changes; keeps unchanged cards and their approvals |
 | `diffdeck design` | Prepare `.diffdeck/` for designing a feature; no pull request or branch needed |
+| `diffdeck mcp` | MCP server for your agent: queries and hand-offs from the page (see [Work from the page](#work-from-the-page-queries-and-one-click-hand-off)) |
 | `diffdeck validate` | Check the agent's `breakdown.json`, `explain.json` and `design.json` and list any errors |
 | `diffdeck feedback` | Print your feedback (`.diffdeck/feedback.md`) |
 
@@ -598,6 +636,7 @@ All files live in `.diffdeck/` at the repository root. diffdeck adds that folder
 | `explain.json` | agent | The design explanation shown under **Explain** |
 | `DESIGN_TASK.md`, `design.schema.json` | `prepare`, `design` | Instructions and output format for a feature design |
 | `design.json` | agent | The feature design shown under **Design**; kept when a new change is prepared |
+| `threads.json`, `inbox.json` | the server | Query threads, and the queue of queries and hand-offs for a connected agent |
 | `feedback.json` | browser | Your review state, restored when you reopen it |
 | `feedback.md` | browser | The hand-off for the agent |
 | `replies.json` | agent | Answers to your questions, shown under each one |
@@ -842,6 +881,7 @@ node bin/diffdeck.js demo
 - `bin/` is the command-line interface
 - `lib/` holds diff parsing, validation, the server, GitHub posting and the agent instructions
 - `ui/` is plain HTML, CSS and JavaScript, with no build step; `ui/graph.js` is the diagram layout engine
+- `ui/agent.js` is the query threads and the Agent panel; `lib/mcp.js` and `lib/agentlink.js` are the agent side
 - `ui/explain.js` is the Explain and Design views (architecture comparison, scenario player, decision cards, code peek)
 - `schema/` holds the breakdown, explanation and design formats
 - `test/browser/run.js` checks the Explain and Design tabs in headless Chrome (`node --experimental-websocket test/browser/run.js` on Node 20); it is not part of `npm test`

@@ -510,6 +510,116 @@ test('design: a design-only workspace, choices in feedback.md, kept across a lat
   done();
 });
 
+test('agent link: threads, queue, long poll, hand-off, cancel', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { agentLink } = require('../lib/agentlink');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-link-'));
+  const link = agentLink(dir);
+
+  assert.strictEqual(await link.next(0), null, 'nothing queued');
+  // A waiting agent is woken by a new query.
+  const waiting = link.next(5000);
+  assert.ok(link.connected(), 'an agent that is waiting counts as connected');
+  const t = link.ask({ type: 'line', file: 'a.js', side: 'new', line: 3, code: 'x()', evil: 1 }, 'Why x?');
+  const item = await waiting;
+  assert.strictEqual(item.type, 'query');
+  assert.strictEqual(item.thread, t.id);
+  assert.strictEqual(item.status, 'delivered');
+  assert.deepStrictEqual(Object.keys(t.anchor).sort(), ['cardId', 'code', 'file', 'line', 'side', 'type']);
+
+  link.reply(t.id, '- because');
+  link.followUp(t.id, 'And y?');
+  const v = link.view();
+  assert.strictEqual(v.threads[0].status, 'waiting');
+  assert.deepStrictEqual(v.threads[0].messages.map((m) => m.from), ['user', 'agent', 'user']);
+  assert.strictEqual((await link.next(0)).thread, t.id, 'the follow-up is queued for the agent');
+
+  // One open hand-off at a time; withdrawn only while queued.
+  const h = link.handoff();
+  assert.strictEqual(link.handoff().id, h.id);
+  assert.strictEqual(link.cancel(h.id).status, 'cancelled');
+  const h2 = link.handoff();
+  assert.notStrictEqual(h2.id, h.id);
+  assert.strictEqual((await link.next(0)).id, h2.id);
+  assert.throws(() => link.cancel(h2.id), /already delivered/);
+  assert.strictEqual(link.setStatus(h2.id, 'done', 'Renamed it').status, 'done');
+  assert.throws(() => link.setStatus(h2.id, 'sleeping'), /state must be/);
+
+  // A request that goes away releases its wait.
+  const ctl = new AbortController();
+  const p = link.next(10000, ctl.signal);
+  ctl.abort();
+  assert.strictEqual(await p, null);
+
+  // Answers written to replies.json by an agent without the tools are shown.
+  const t2 = link.ask({ type: 'general' }, 'Ready?');
+  const merged = link.view({ [t2.id]: [{ text: 'Yes.' }] }).threads.find((x) => x.id === t2.id);
+  assert.strictEqual(merged.status, 'answered');
+  assert.throws(() => link.ask({ type: 'general' }, '   '), /empty/);
+  assert.throws(() => link.reply('nope', 'x'), /no thread/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('diffdeck mcp: protocol, tools, a query answered from the page, cancellation', async () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { spawn, execFileSync } = require('child_process');
+  const BIN = path.join(__dirname, '..', 'bin', 'diffdeck.js');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-mcp-'));
+  const env = { ...process.env, DIFFDECK_HOME: path.join(tmp, 'home'), DIFFDECK_PORT: '4794', DIFFDECK_NO_OPEN: '1' };
+  const repo = /created at (\S+)/.exec(execFileSync(process.execPath, [BIN, 'demo'], { env, encoding: 'utf8' }))[1];
+  const base = 'http://127.0.0.1:4794/demo/';
+  const mcp = spawn(process.execPath, [BIN, 'mcp'], { cwd: repo, env, stdio: ['pipe', 'pipe', 'ignore'] });
+  const replies = new Map();
+  let buf = '';
+  mcp.stdout.on('data', (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); if (replies.has(m.id)) { replies.get(m.id)(m); replies.delete(m.id); } }
+  });
+  let id = 0;
+  const rpc = (method, params) => new Promise((r) => { const n = ++id; replies.set(n, r); mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: n, method, params })}\n`); });
+  const post = async (p, b) => (await fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })).json();
+  try {
+    const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    assert.strictEqual(init.result.serverInfo.name, 'diffdeck');
+    assert.ok(init.result.capabilities.tools);
+    assert.deepStrictEqual((await rpc('tools/list', {})).result.tools.map((t) => t.name), ['diffdeck_wait', 'diffdeck_reply', 'diffdeck_status']);
+    assert.strictEqual((await rpc('nope/method', {})).error.code, -32601);
+
+    const wait = rpc('tools/call', { name: 'diffdeck_wait', arguments: { timeout_seconds: 20 } });
+    await new Promise((r) => setTimeout(r, 1500));
+    const { thread } = await post('api/threads', { anchor: { type: 'line', cardId: 'retry-loop', file: 'src/client.js', side: 'new', line: 14, code: 'if (res.status >= 500)' }, text: 'Why 500?' });
+    const got = (await wait).result.content[0].text;
+    assert.match(got, new RegExp(`Thread id: ${thread.id}`));
+    assert.match(got, /About: src\/client\.js:14/);
+    const r = await rpc('tools/call', { name: 'diffdeck_reply', arguments: { thread_id: thread.id, text: '- often transient' } });
+    assert.ok(!r.result.isError);
+    const state = await (await fetch(`${base}api/state`)).json();
+    assert.strictEqual(state.agent.threads.find((t) => t.id === thread.id).status, 'answered');
+
+    // Cancelling a wait sends no response and leaves new work queued.
+    const n = id + 1;
+    let answered = false;
+    rpc('tools/call', { name: 'diffdeck_wait', arguments: { timeout_seconds: 60 } }).then(() => { answered = true; });
+    await new Promise((res) => setTimeout(res, 500));
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: n } })}\n`);
+    await new Promise((res) => setTimeout(res, 500));
+    const q = (await post('api/threads', { anchor: { type: 'general' }, text: 'Still there?' })).thread;
+    await new Promise((res) => setTimeout(res, 500));
+    const items = (await (await fetch(`${base}api/state`)).json()).agent.items;
+    assert.strictEqual(items.find((i) => i.thread === q.id).status, 'queued');
+    assert.ok(!answered);
+    assert.ok((await rpc('tools/call', { name: 'diffdeck_reply', arguments: { thread_id: 'nope', text: 'x' } })).result.isError);
+  } finally {
+    mcp.kill();
+    try { execFileSync(process.execPath, [BIN, 'stop', '--all'], { env, stdio: 'ignore' }); } catch { /* stopped */ }
+  }
+});
+
 test('release notes: one per version, shown once after an upgrade', () => {
   const fs = require('fs');
   const os = require('os');

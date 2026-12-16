@@ -34,6 +34,7 @@ async function main() {
     const page = await connect(9351);
     await explainChecks(page, base, repo);
     await designChecks(page, base, repo);
+    await agentChecks(page, base);
     check('no script errors', page.errors.length === 0, page.errors.join(' | ').slice(0, 600));
   } finally {
     clearTimeout(timer);
@@ -154,6 +155,72 @@ async function designChecks(p, base, repo) {
   await sleep(400);
   check('design: no sideways scroll at 390px', (await p.ev(`return document.documentElement.scrollWidth`)) <= 390);
   await p.size(1400, 1000);
+}
+
+// The page side of queries and hand-off, with a simulated agent doing what
+// diffdeck mcp does over the hub's API.
+async function agentChecks(p, base) {
+  const agent = {
+    next: async (wait = 10) => (await fetch(`${base}api/agent/next?wait=${wait}`)).json(),
+    post: async (path, body) => (await fetch(base + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json(),
+  };
+  await p.go(`${base}#review`);
+  await p.ev(`location.hash = ''; return 1`);
+  await sleep(400);
+  check('agent: Agent button, not connected yet', (await p.count('#agent-btn')) === 1 && !(await p.ev(`return document.querySelector('#agent-btn .dot').classList.contains('on')`)));
+  // A query on a line: Comment / Query toggle, send button at the side.
+  await p.ev(`openCard('retry-loop'); return 1`);
+  await sleep(300);
+  await p.ev(`S.sheetTab = 'diff'; renderSheet(); return 1`);
+  await sleep(300);
+  await p.click('tr.line [data-act="comment"]');
+  check('agent: composer offers Comment and Query', (await p.ev(`return [...document.querySelectorAll('[data-act="c-kind"]')].map(b => b.textContent).join(',')`)) === 'Comment,Query');
+  await p.click('[data-act="c-kind"][data-v="query"]');
+  check('agent: query mode puts the send button beside the box', (await p.count('.ask-row #composer + .ask-send')) === 1);
+  await p.ev(`const t = document.getElementById('composer'); t.value = 'Why retry on 500?'; t.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
+  await p.click('.ask-send[data-act="save-c"]');
+  await sleep(600);
+  check('agent: the query shows as a thread, waiting', (await p.count('.cbox.is-query .thread.waiting')) === 1 && (await p.text('.thread .msg.user')).includes('Why retry on 500?'));
+  // The agent picks it up and answers; the page updates by itself.
+  const got = await agent.next(5);
+  check('agent: the agent receives the query with its line', got.item && got.item.type === 'query' && got.thread.anchor.file && got.thread.messages[0].text === 'Why retry on 500?');
+  await p.ev(`const t = document.querySelector('.thread textarea[data-draft]'); t.focus(); t.value = 'half-typed'; t.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
+  await agent.post('api/agent/reply', { thread: got.thread.id, text: '- **500** is often transient\n- so it is retried like 503' });
+  await sleep(3500);
+  check('agent: the answer appears without a reload', (await p.text('.thread .msg.agent')).includes('often transient') && (await p.count('.thread .msg.agent b')) === 1);
+  check('agent: a half-typed follow-up survives the update, with focus', (await p.ev(`const t = document.querySelector('.thread textarea[data-draft]'); return t.value === 'half-typed' && document.activeElement === t`)));
+  check('agent: the page shows the agent as connected', await p.ev(`return document.querySelector('#agent-btn .dot').classList.contains('on')`));
+  // Follow up with Enter.
+  await p.key('Enter', 13);
+  await sleep(600);
+  const fu = await agent.next(5);
+  check('agent: Enter sends the follow-up to the agent', fu.item && fu.thread.messages.length === 3 && fu.thread.messages[2].text === 'half-typed');
+  await agent.post('api/agent/reply', { thread: fu.thread.id, text: 'Yes.' });
+  // Hand off from the side panel; progress comes back.
+  await p.ev(`document.querySelector('[data-act="close"]') && document.querySelector('[data-act="close"]').click(); return 1`);
+  await p.click('#agent-btn');
+  await sleep(300);
+  check('agent: side panel with Hand off at the top', (await p.count('#apanel:not([hidden]) .ap-handoff [data-act="a-handoff"]')) === 1);
+  const waitH = agent.next(10);
+  await p.click('#apanel [data-act="a-handoff"]');
+  const h = await waitH;
+  check('agent: Hand off reaches the agent with feedback.md', h.item && h.item.type === 'handoff' && h.feedback.includes('# Review feedback'));
+  await agent.post('api/agent/status', { item: h.item.id, state: 'working' });
+  await sleep(3200);
+  check('agent: the panel shows the agent working', (await p.text('#apanel .ho-status')).includes('working on it'));
+  await agent.post('api/agent/status', { item: h.item.id, state: 'done', note: '- renamed retries' });
+  await sleep(3200);
+  check('agent: the panel shows done with the note', (await p.text('#apanel .ho-status')).includes('Done') && (await p.text('#apanel .ho-status')).includes('renamed retries'));
+  check('agent: the panel lists the threads', (await p.count('#apanel .thread')) >= 1);
+  // A query about a design decision.
+  await p.click('#agent-btn');
+  await p.go(`${base}#design`);
+  await p.ev(`const t = document.querySelector('.d-card .d-ask textarea'); t.value = 'Per host or per URL for /v1?'; t.dispatchEvent(new Event('input', { bubbles: true })); return 1`);
+  await p.click('.d-card .d-ask .ask-send');
+  await sleep(600);
+  const dq = await agent.next(5);
+  check('agent: a design-decision query carries its decision', dq.item && dq.thread.anchor.type === 'design');
+  check('agent: the thread shows on the design card', (await p.count('.d-card .d-ask .thread')) === 1);
 }
 
 main().catch((e) => { console.log('ERROR', e.message); process.exitCode = 1; });
